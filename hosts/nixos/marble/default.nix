@@ -10,7 +10,7 @@ let
   isodir = "${vmdir}/isos";
 
   win11-vmdir = "${vmdir}/win11";
-  win11-vmpart = "/home/kate/vms/win11/win11.qcow2";
+  win11-vmpart = "/home/kate/vms/win11/win11-sth.qcow2";
 
   vmdirs = [
     isodir
@@ -72,6 +72,21 @@ in
   desktop.enable = true;
   desktop.multi-de = false;
   wifi.enable = true;
+  networking.networkmanager.dispatcherScripts = [
+    {
+      source = pkgs.writeShellScript "wifi-scan-current-frequency" ''
+        if [ "$1" = "wlp99s0" ] && [ "$2" = "up" ]; then
+          read -r _ path < <(
+            ${pkgs.systemd}/bin/busctl call fi.w1.wpa_supplicant1 \
+              /fi/w1/wpa_supplicant1 fi.w1.wpa_supplicant1 GetInterface s "$1"
+          )
+          ${pkgs.systemd}/bin/busctl set-property fi.w1.wpa_supplicant1 "''${path//\"/}" \
+            fi.w1.wpa_supplicant1.Interface ScanCurFreq s 1
+        fi
+      '';
+      type = "basic";
+    }
+  ];
   games.enable = true;
   embedded.enable = true;
 
@@ -160,6 +175,21 @@ in
     ];
     verdict = "accept";
   };
+  blackwall.rules.kde-connect = {
+    from = [ "uplink" ];
+    destinationPorts =
+      let
+        ports = lib.lists.range 1714 1764;
+      in
+      (map (p: {
+        port = p;
+        type = "tcp";
+      }) ports)
+      ++ (map (p: {
+        port = p;
+        type = "udp";
+      }) ports);
+  };
 
   age.secrets.pfp = {
     file = (inputs.secrets + /pfp.age);
@@ -245,16 +275,20 @@ in
         smtp = config.age.secrets.kate-git-smtp.path;
       };
       helix.enable = true;
-      home.packages = with pkgs; [
-        unstable.devenv
-        slack
-        virt-manager
-        inputs.colmena.packages.${system}.colmena
-        # (blender.override {
-        #   cudaSupport = true;
-        # })
-        unityhub
-      ] ++ additionalPackages;
+      home.packages =
+        with pkgs;
+        [
+          unstable.devenv
+          slack
+          virt-manager
+          inputs.colmena.packages.${system}.colmena
+          # (blender.override {
+          #   cudaSupport = true;
+          # })
+          unityhub
+          ddcutil
+        ]
+        ++ additionalPackages;
 
       syncthing = {
         enable = true;
