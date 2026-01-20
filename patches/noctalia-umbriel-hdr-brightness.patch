@@ -1,0 +1,289 @@
+diff --git a/docs/user/services/brightness.mdx b/docs/user/services/brightness.mdx
+index fa9e61be4..fba6b1f89 100644
+--- a/docs/user/services/brightness.mdx
++++ b/docs/user/services/brightness.mdx
+@@ -15,7 +15,7 @@ minimum_brightness = 0.0    # never let brightness drop below this floor (0.0 to
+ sync_all_monitors = false   # if set to true, makes every display have the same brightness
+ 
+ [brightness.monitor.eDP-1]
+-backend = "backlight"   # auto | none | backlight | ddcutil
++backend = "backlight"   # auto | none | backlight | ddcutil | umbriel
+ backlight_device = "intel_backlight"   # explicit sysfs device name or path
+ 
+ [brightness.monitor.DP-1]
+@@ -31,7 +31,8 @@ Notes:
+ - `minimum_brightness` is an opt-in floor (default `0.0` = disabled). Any brightness change is clamped to at least this value, and the control center slider cannot go below it - useful to keep the screen from going completely dark.
+ - `sync_all_monitors` only syncs the brightnesses when one of the display brightnesses change, it does not actively sync them every now and then
+ - Per-monitor overrides use the same connector/description matching rules as bar monitor overrides.
+-- `backend = "auto"` prefers kernel backlight when available and falls back to `ddcutil`.
++- `backend = "auto"` prefers kernel backlight when available and falls back to `ddcutil`; in HDR, kernel-backlight outputs use Umbriel software brightness instead.
++- `backend = "umbriel"` uses Umbriel's compositor software brightness while HDR is active, rather than hardware backlight or DDC/CI. SDR behavior is unchanged.
+ - `backend = "none"` hides brightness control for the matched monitor.
+ - `backlight_device` pins a monitor to a specific sysfs backlight device when a connector exposes more than one - accepts a bare name (`intel_backlight`) or a full path; run `noctalia msg brightness-list-backlight-devices` to list the available device names.
+ - `scheduled_day_brightness` and `scheduled_night_brightness` override the global scheduled brightness targets for the matched monitor only (see [Night Light](/noctalia/services/night-light/)); omit them to inherit the global values, they are ignored while `sync_all_monitors = true`. They are also editable per monitor in **Location → Monitors** with the advanced toggle enabled.
+diff --git a/example.toml b/example.toml
+index d990e5a36..bdb8dbf67 100644
+--- a/example.toml
++++ b/example.toml
+@@ -349,7 +349,7 @@ enable_ddcutil = false
+ 
+ # Per-monitor backend override:
+ # [brightness.monitor.eDP-1]
+-# backend = "backlight"             # auto | none | backlight | ddcutil
++# backend = "backlight"             # auto | none | backlight | ddcutil | umbriel
+ # backlight_device = "intel_backlight"  # explicit sysfs device name or path; run: noctalia msg brightness-list-backlight-devices
+ # [brightness.monitor.DP-1]
+ # backend = "ddcutil"
+diff --git a/src/config/config_types.h b/src/config/config_types.h
+index 11bc1eab3..cde3682ba 100644
+--- a/src/config/config_types.h
++++ b/src/config/config_types.h
+@@ -1569,6 +1569,7 @@ enum class BrightnessBackendPreference : std::uint8_t {
+   None = 1,
+   Backlight = 2,
+   Ddcutil = 3,
++  Umbriel = 4,
+ };
+ 
+ constexpr EnumOption<BrightnessBackendPreference> kBrightnessBackendPreferences[] = {
+@@ -1576,6 +1577,7 @@ constexpr EnumOption<BrightnessBackendPreference> kBrightnessBackendPreferences[
+     {BrightnessBackendPreference::None, "none", ""},
+     {BrightnessBackendPreference::Backlight, "backlight", ""},
+     {BrightnessBackendPreference::Ddcutil, "ddcutil", ""},
++    {BrightnessBackendPreference::Umbriel, "umbriel", ""},
+ };
+ 
+ struct BrightnessMonitorOverride {
+diff --git a/src/system/brightness_service.cpp b/src/system/brightness_service.cpp
+index 9a6e9fa93..602a05fca 100644
+--- a/src/system/brightness_service.cpp
++++ b/src/system/brightness_service.cpp
+@@ -1,6 +1,7 @@
+ #include "system/brightness_service.h"
+ 
+ #include "compositors/compositor_platform.h"
++#include "compositors/umbriel/umbriel_runtime.h"
+ #include "config/config_types.h"
+ #include "core/inotify/inotify.h"
+ #include "core/log.h"
+@@ -71,6 +72,7 @@ namespace {
+     std::string sysfsPath;
+     std::string connectorName;
+     int inotifyWd = -1;
++    bool softwareBrightness = false;
+ 
+     int ddcBus = -1;
+     // Incremented on each user brightness write; completions with an older epoch are ignored.
+@@ -1277,8 +1279,57 @@ struct BrightnessService::Impl {
+     }
+   }
+ 
++  bool setUmbrielHdrBrightness(DisplayInternal& display, float value) {
++    const WaylandOutput* output = findOutputByConnector(wayland, display.connectorName);
++    const BrightnessBackendPreference preference = backendPreferenceForOutput(activeConfig, output);
++    if (preference != BrightnessBackendPreference::Umbriel
++        && !(preference == BrightnessBackendPreference::Auto && display.backend == RuntimeBackend::Backlight)) {
++      return false;
++    }
++
++    auto& runtime = platform.umbrielRuntime();
++    if (!runtime.available()) {
++      return false;
++    }
++    const auto response = runtime.requestCommand("outputs");
++    if (!response) {
++      return false;
++    }
++    const auto outputs = response->find("ok");
++    if (outputs == response->end() || !outputs->is_array()) {
++      return false;
++    }
++    const bool hdrActive = std::ranges::any_of(*outputs, [&](const auto& output) {
++      return output.is_object() && output.value("name", "") == display.connectorName
++          && output.value("hdr_active", false);
++    });
++    if (!hdrActive) {
++      return false;
++    }
++
++    if (display.backend == RuntimeBackend::Backlight) {
++      setBacklightBrightness(display, 1.0F, false);
++    }
++    if (!runtime.requestAction(
++            "output-brightness", {{"brightness", value}, {"output", display.connectorName}}
++        )) {
++      return false;
++    }
++    display.softwareBrightness = true;
++    display.pub.brightness = value;
++    syncPublicDisplay(display);
++    if (changeCallback) {
++      changeCallback();
++    }
++    return true;
++  }
++
+   void setBrightness(DisplayInternal* display, float value) {
+     value = std::clamp(value, activeConfig.minimumBrightness, 1.0F);
++    if (setUmbrielHdrBrightness(*display, value)) {
++      return;
++    }
++    display->softwareBrightness = false;
+     switch (display->backend) {
+     case RuntimeBackend::Backlight:
+       setBacklightBrightness(*display, value);
+@@ -1481,7 +1532,7 @@ struct BrightnessService::Impl {
+     scheduledWriteActive = false;
+   }
+ 
+-  void setBacklightBrightness(DisplayInternal& display, float value) {
++  void setBacklightBrightness(DisplayInternal& display, float value, bool notify = true) {
+     const auto rawValue = static_cast<std::uint32_t>(std::round(value * static_cast<float>(display.maxRaw)));
+     const std::string& backlightName = display.backlightName.empty() ? display.pub.id : display.backlightName;
+     if (sessionProxy != nullptr) {
+@@ -1489,20 +1540,22 @@ struct BrightnessService::Impl {
+         sessionProxy->callMethod("SetBrightness")
+             .onInterface(kLogindSessionInterface)
+             .withArguments(std::string("backlight"), backlightName, rawValue);
+-        display.pub.brightness = static_cast<float>(rawValue) / static_cast<float>(display.maxRaw);
+-        syncPublicDisplay(display);
+-        if (changeCallback) {
+-          changeCallback();
++        if (notify) {
++          display.pub.brightness = static_cast<float>(rawValue) / static_cast<float>(display.maxRaw);
++          syncPublicDisplay(display);
++          if (changeCallback) {
++            changeCallback();
++          }
+         }
+         return;
+       } catch (const sdbus::Error& e) {
+         kLog.warn("SetBrightness failed for '{}' via '{}': {}", display.pub.id, backlightName, e.what());
+       }
+     }
+-    writeSysfsBacklight(display, rawValue);
++    writeSysfsBacklight(display, rawValue, notify);
+   }
+ 
+-  bool writeSysfsBacklight(DisplayInternal& display, std::uint32_t rawValue) {
++  bool writeSysfsBacklight(DisplayInternal& display, std::uint32_t rawValue, bool notify = true) {
+     const std::string brightnessPath = display.sysfsPath + "/brightness";
+     std::ofstream file(brightnessPath);
+     if (!file.is_open()) {
+@@ -1515,10 +1568,12 @@ struct BrightnessService::Impl {
+       kLog.warn("failed to write brightness to '{}'", brightnessPath);
+       return false;
+     }
+-    display.pub.brightness = static_cast<float>(rawValue) / static_cast<float>(display.maxRaw);
+-    syncPublicDisplay(display);
+-    if (changeCallback) {
+-      changeCallback();
++    if (notify) {
++      display.pub.brightness = static_cast<float>(rawValue) / static_cast<float>(display.maxRaw);
++      syncPublicDisplay(display);
++      if (changeCallback) {
++        changeCallback();
++      }
+     }
+     return true;
+   }
+@@ -1876,6 +1931,9 @@ struct BrightnessService::Impl {
+     if (display == nullptr || display->backend != RuntimeBackend::Ddcutil || display->ddcBus != completion.bus) {
+       return false;
+     }
++    if (display->softwareBrightness) {
++      return false;
++    }
+ 
+     if (completion.writeEpoch != display->ddcWriteEpoch) {
+       kLog.debug(
+@@ -1930,6 +1988,9 @@ struct BrightnessService::Impl {
+         if (display.backend != RuntimeBackend::Backlight || display.inotifyWd != event->wd) {
+           continue;
+         }
++        if (display.softwareBrightness) {
++          break;
++        }
+ 
+         const float newBrightness = readBacklightBrightness(display.sysfsPath, display.maxRaw);
+         if (std::abs(newBrightness - display.pub.brightness) > 0.001F) {
+diff --git a/tests/brightness_service_test.cpp b/tests/brightness_service_test.cpp
+index b67291950..73e1c9e98 100644
+--- a/tests/brightness_service_test.cpp
++++ b/tests/brightness_service_test.cpp
+@@ -1,4 +1,5 @@
+ #include "compositors/compositor_platform.h"
++#include "compositors/umbriel/umbriel_runtime.h"
+ #include "config/config_types.h"
+ #include "core/timer_manager.h"
+ #include "system/brightness_service.h"
+@@ -25,6 +26,7 @@
+ #include <string>
+ #include <string_view>
+ #include <sys/socket.h>
++#include <sys/un.h>
+ #include <thread>
+ #include <unistd.h>
+ #include <utility>
+@@ -767,6 +769,41 @@ namespace {
+     }));
+   }
+ 
++  void checkUmbrielActionProtocol() {
++    const std::string socketPath = "/tmp/noctalia-umbriel-test-" + std::to_string(getpid()) + ".sock";
++    ::unlink(socketPath.c_str());
++    const int server = ::socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
++    TEST_CHECK(server >= 0);
++    sockaddr_un address{};
++    address.sun_family = AF_UNIX;
++    std::ranges::copy(socketPath, address.sun_path);
++    TEST_CHECK(::bind(server, reinterpret_cast<sockaddr*>(&address), sizeof(address)) == 0);
++    TEST_CHECK(::listen(server, 1) == 0);
++    const EnvironmentVariable socketEnvironment("UMBRIEL_SOCKET", socketPath);
++
++    std::jthread responder([&] {
++      const int client = ::accept(server, nullptr, nullptr);
++      TEST_CHECK(client >= 0);
++      std::array<char, 256> buffer{};
++      const ssize_t count = ::read(client, buffer.data(), buffer.size());
++      TEST_CHECK(count > 0);
++      const std::string request(buffer.data(), static_cast<std::size_t>(count));
++      TEST_CHECK(request.find("\"cmd\":\"action\"") != std::string::npos);
++      TEST_CHECK(request.find("\"action\":\"output-brightness\"") != std::string::npos);
++      TEST_CHECK(request.find("\"brightness\":0.6") != std::string::npos);
++      TEST_CHECK(request.find("\"output\":\"eDP-1\"") != std::string::npos);
++      constexpr std::string_view reply = "{\"ok\":null}\n";
++      TEST_CHECK(::write(client, reply.data(), reply.size()) == static_cast<ssize_t>(reply.size()));
++      ::close(client);
++    });
++
++    compositors::umbriel::UmbrielRuntime runtime;
++    TEST_CHECK(runtime.requestAction("output-brightness", {{"brightness", 0.6}, {"output", "eDP-1"}}));
++    responder.join();
++    ::close(server);
++    ::unlink(socketPath.c_str());
++  }
++
+ } // namespace
+ 
+ int main(int argc, char** argv) {
+@@ -784,6 +821,7 @@ int main(int argc, char** argv) {
+   checkDisableCancelsDelayedDiscovery();
+   checkExclusionsStopRetries();
+   checkOutputRemovalCancelsRetry();
++  checkUmbrielActionProtocol();
+   checkScheduleWaitsForResolvedCoordinates();
+   checkReloadRebuildsOnlyOnBrightnessChange();
+   checkSyncAllIgnoresPerMonitorTargets();
+diff --git a/tests/config_schema_roundtrip_test.cpp b/tests/config_schema_roundtrip_test.cpp
+index 9582cb6a1..fec8221d0 100644
+--- a/tests/config_schema_roundtrip_test.cpp
++++ b/tests/config_schema_roundtrip_test.cpp
+@@ -440,6 +440,7 @@ location = "https://example.invalid/bad"
+     c.brightness.ddcutilIgnoreMmids = {"ABC123"};
+     c.brightness.monitorOverrides = {
+         {"DP-1", BrightnessBackendPreference::Ddcutil, std::nullopt, 7, 0.8F, 0.25F},
++        {"DP-2", BrightnessBackendPreference::Umbriel, std::nullopt, std::nullopt},
+         {"eDP-1", std::nullopt, "intel_backlight", std::nullopt},
+     };
+     c.battery.warningThreshold = 15;

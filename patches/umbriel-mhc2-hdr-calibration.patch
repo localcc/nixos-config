@@ -1,0 +1,286 @@
+diff --git a/src/output/colorimetry.h b/src/output/colorimetry.h
+index 1f6c004c..4b2005c2 100644
+--- a/src/output/colorimetry.h
++++ b/src/output/colorimetry.h
+@@ -115,6 +115,12 @@ namespace umbriel {
+     return characterized && gamut == SdrGamut::Srgb && !hdrActive;
+   }
+ 
++  // Owning handle for a wlroots color transform.
++  struct ColorTransformDeleter {
++    void operator()(wlr_color_transform* transform) const;
++  };
++  using ColorTransformPtr = std::unique_ptr<wlr_color_transform, ColorTransformDeleter>;
++
+   struct IccParse {
+     // Empty when the profile is rejected or the build lacks ICC support.
+     std::optional<PanelColorimetry> colorimetry;
+@@ -122,14 +128,9 @@ namespace umbriel {
+     std::string error;
+     // Non-fatal notes (e.g. a vcgt tag that was ignored).
+     std::vector<std::string> warnings;
++    ColorTransformPtr hdrCalibration;
+   };
+ 
+-  // Owning handle for a wlroots color transform.
+-  struct ColorTransformDeleter {
+-    void operator()(wlr_color_transform* transform) const;
+-  };
+-  using ColorTransformPtr = std::unique_ptr<wlr_color_transform, ColorTransformDeleter>;
+-
+   // Refcounted transform ownership for one that outlives the object that built
+   // it: a description handed to clients and held by a scene buffer meanwhile.
+   using SharedColorTransform = std::shared_ptr<wlr_color_transform>;
+diff --git a/src/output/colorimetry_icc_lcms2.cpp b/src/output/colorimetry_icc_lcms2.cpp
+index 727f0e1b..02ae35d9 100644
+--- a/src/output/colorimetry_icc_lcms2.cpp
++++ b/src/output/colorimetry_icc_lcms2.cpp
+@@ -227,6 +227,83 @@ namespace umbriel {
+       return cmsBuildTabulatedToneCurve16(nullptr, static_cast<cmsUInt32Number>(samples.size()), samples.data());
+     }
+ 
++    uint32_t mhc2U32(std::span<const uint8_t> data, size_t at) {
++      return (uint32_t{data[at]} << 24)
++          | (uint32_t{data[at + 1]} << 16)
++          | (uint32_t{data[at + 2]} << 8)
++          | uint32_t{data[at + 3]};
++    }
++
++    double mhc2Fixed(std::span<const uint8_t> data, size_t at) {
++      return static_cast<int32_t>(mhc2U32(data, at)) / 65536.0;
++    }
++
++    ColorTransformPtr parseMhc2Calibration(cmsHPROFILE profile, std::vector<std::string>& warnings) {
++      constexpr auto signature = static_cast<cmsTagSignature>(0x4D484332);
++      const cmsUInt32Number size = cmsReadRawTag(profile, signature, nullptr, 0);
++      if (size == 0) {
++        return {};
++      }
++      std::vector<uint8_t> data(size);
++      if (size < 36 || cmsReadRawTag(profile, signature, data.data(), size) != size || mhc2U32(data, 0) != 0x4D484332) {
++        warnings.emplace_back("ignoring a malformed MHC2 tag");
++        return {};
++      }
++
++      const uint32_t matrixOffset = mhc2U32(data, 20);
++      if (matrixOffset != 0) {
++        if (matrixOffset > data.size() || 48 > data.size() - matrixOffset) {
++          warnings.emplace_back("ignoring an out-of-bounds MHC2 matrix");
++        } else {
++          bool identity = true;
++          for (size_t row = 0; row < 3; ++row) {
++            for (size_t column = 0; column < 3; ++column) {
++              const double expected = row == column ? 1.0 : 0.0;
++              identity = identity && std::abs(mhc2Fixed(data, matrixOffset + (row * 4 + column) * 4) - expected) < 1e-4;
++            }
++          }
++          if (!identity) {
++            warnings.emplace_back("ignoring a non-identity MHC2 matrix; applying its response curves only");
++          }
++        }
++      }
++
++      const uint32_t count = mhc2U32(data, 8);
++      if (count == 0) {
++        return {};
++      }
++      const uint64_t curveSize = 8 + uint64_t{count} * 4;
++      const std::array<uint32_t, 3> offsets{mhc2U32(data, 24), mhc2U32(data, 28), mhc2U32(data, 32)};
++      if (count < 2 || std::ranges::any_of(offsets, [&](uint32_t offset) {
++            return offset > data.size() || curveSize > data.size() - offset || mhc2U32(data, offset) != 0x73663332;
++          })) {
++        warnings.emplace_back("ignoring malformed MHC2 response curves");
++        return {};
++      }
++
++      std::array<std::vector<uint16_t>, 3> curves;
++      bool identity = true;
++      for (size_t channel = 0; channel < curves.size(); ++channel) {
++        curves[channel].resize(count);
++        for (size_t index = 0; index < count; ++index) {
++          const double value = std::clamp(mhc2Fixed(data, offsets[channel] + 8 + index * 4), 0.0, 1.0);
++          curves[channel][index] = static_cast<uint16_t>(std::lround(value * 65535.0));
++          const auto expected = static_cast<uint16_t>(std::lround(65535.0 * index / (count - 1)));
++          identity = identity && std::abs(static_cast<int>(curves[channel][index]) - static_cast<int>(expected)) <= 1;
++        }
++      }
++      if (identity) {
++        return {};
++      }
++      ColorTransformPtr transform(wlr_color_transform_init_lut_3x1d(
++          count, curves[0].data(), curves[1].data(), curves[2].data()
++      ));
++      if (!transform) {
++        warnings.emplace_back("failed to create the MHC2 response-curve transform");
++      }
++      return transform;
++    }
++
+   } // namespace
+ 
+   IccParse parseIccProfile(std::span<const uint8_t> data, IccClassScope scope) {
+@@ -411,6 +488,7 @@ namespace umbriel {
+     }
+ 
+     result.colorimetry = std::move(panel);
++    result.hdrCalibration = parseMhc2Calibration(profile.get(), result.warnings);
+     return result;
+   }
+ 
+diff --git a/src/output/output.cpp b/src/output/output.cpp
+index e97c01c5..96a93417 100644
+--- a/src/output/output.cpp
++++ b/src/output/output.cpp
+@@ -512,6 +512,7 @@ namespace umbriel {
+     }
+     m_sdrGamutSource = key;
+     m_sdrGamutResolved = true;
++    m_hdrCalibrationTransform.reset();
+     m_sdrGamutTransform.reset();
+     m_panelDecodeTransform.reset();
+     m_panelColorimetry.reset();
+@@ -572,6 +573,7 @@ namespace umbriel {
+         }
+         if (parsed.colorimetry) {
+           panel = std::move(parsed.colorimetry);
++          m_hdrCalibrationTransform = std::move(parsed.hdrCalibration);
+           m_resolvedColorProfile = profilePath;
+           // The advertised profile is the file exactly as configured.
+           m_iccProfile = iccStoreForFileProfile(bytes);
+@@ -1004,10 +1006,10 @@ namespace umbriel {
+         sceneOptions.effect_capture_pending = effectCapturePending(captureLocks);
+         sceneOptions.capture_exclusion = captureExclusionPending(captureLocks);
+         m_effectCaptureBuilt = sceneOptions.effect_capture_pending || sceneOptions.capture_exclusion;
+-        // The SDR gamut mapping rides the scene's supplied transform. An active
+-        // HDR image description owns the output transform instead (the scene
+-        // asserts the two are never combined).
+-        if (sdrGamutStaged(m_sdrGamutTransform != nullptr, configuredSdrGamut(), targetHdr)) {
++        // HDR calibration and SDR gamut mapping ride the scene's supplied transform.
++        if (targetHdr) {
++          sceneOptions.color_transform = m_hdrCalibrationTransform.get();
++        } else if (sdrGamutStaged(m_sdrGamutTransform != nullptr, configuredSdrGamut(), false)) {
+           sceneOptions.color_transform = m_sdrGamutTransform.get();
+         }
+ 
+@@ -2245,7 +2247,9 @@ namespace umbriel {
+       sceneOptions.effect_capture_pending = effectCapturePending(captureLocks);
+       sceneOptions.capture_exclusion = captureExclusionPending(captureLocks);
+       m_effectCaptureBuilt = sceneOptions.effect_capture_pending || sceneOptions.capture_exclusion;
+-      if (sdrGamutStaged(m_sdrGamutTransform != nullptr, configuredSdrGamut(), hdrActive())) {
++      if (hdrActive()) {
++        sceneOptions.color_transform = m_hdrCalibrationTransform.get();
++      } else if (sdrGamutStaged(m_sdrGamutTransform != nullptr, configuredSdrGamut(), false)) {
+         sceneOptions.color_transform = m_sdrGamutTransform.get();
+       }
+       sceneOptions.require_animation_success = m_workspaceGroup != nullptr && m_workspaceGroup->revealActive();
+diff --git a/src/output/output.h b/src/output/output.h
+index 31ff94ef..649a02d6 100644
+--- a/src/output/output.h
++++ b/src/output/output.h
+@@ -277,6 +277,7 @@ namespace umbriel {
+     float m_defaultScale = 1.0F;
+     std::optional<HdrStaticMetadata> m_hdrStaticMetadata;
+     std::optional<float> m_runtimeSdrWhite;
++    ColorTransformPtr m_hdrCalibrationTransform;
+     // Cached SDR gamut transform, staged as the scene's supplied transform
+     // while a characterization is active and sdr_gamut is "srgb".
+     ColorTransformPtr m_sdrGamutTransform;
+diff --git a/tests/unit/colorimetry.cpp b/tests/unit/colorimetry.cpp
+index 7e19920e..54799c7e 100644
+--- a/tests/unit/colorimetry.cpp
++++ b/tests/unit/colorimetry.cpp
+@@ -798,6 +798,74 @@ UMBRIEL_TEST(iccVcgtIsIgnoredOnMatrixShaperProfiles) {
+ #endif
+ }
+ 
++UMBRIEL_TEST(iccMhc2ResponseCurvesCreateHdrCalibration) {
++#if !UMBRIEL_HAS_LCMS2
++  std::println("skip: built without lcms2");
++#else
++  std::array<cmsToneCurve*, 3> curves{
++      cmsBuildGamma(nullptr, 2.2), cmsBuildGamma(nullptr, 2.2), cmsBuildGamma(nullptr, 2.2)
++  };
++  const cmsCIExyY white = xyY(0.3127, 0.329);
++  const cmsCIExyYTRIPLE primaries{
++      .Red = xyY(0.64, 0.33),
++      .Green = xyY(0.30, 0.60),
++      .Blue = xyY(0.15, 0.06),
++  };
++  cmsHPROFILE profile = cmsCreateRGBProfileTHR(nullptr, &white, &primaries, curves.data());
++  for (cmsToneCurve* curve : curves) {
++    cmsFreeToneCurve(curve);
++  }
++  CHECK(profile != nullptr);
++  if (profile == nullptr) {
++    return;
++  }
++
++  constexpr size_t count = 4;
++  std::vector<uint8_t> mhc(156);
++  writeU32Be(mhc, 0, 0x4D484332);
++  writeU32Be(mhc, 8, count);
++  writeS15Fixed16Be(mhc, 16, 1037.0);
++  writeU32Be(mhc, 20, 36);
++  writeU32Be(mhc, 24, 84);
++  writeU32Be(mhc, 28, 108);
++  writeU32Be(mhc, 32, 132);
++  for (size_t row = 0; row < 3; ++row) {
++    writeS15Fixed16Be(mhc, 36 + (row * 4 + row) * 4, 1.0);
++  }
++  for (size_t channel = 0; channel < 3; ++channel) {
++    const size_t offset = 84 + channel * 24;
++    writeU32Be(mhc, offset, 0x73663332);
++    for (size_t index = 0; index < count; ++index) {
++      const double scale = channel == 0 ? 0.97 : 1.0;
++      writeS15Fixed16Be(mhc, offset + 8 + index * 4, scale * index / (count - 1));
++    }
++  }
++  CHECK(cmsWriteRawTag(
++      profile, static_cast<cmsTagSignature>(0x4D484332), mhc.data(), static_cast<cmsUInt32Number>(mhc.size())
++  ));
++  const std::vector<uint8_t> bytes = saveProfile(profile);
++  cmsCloseProfile(profile);
++
++  const umbriel::IccParse parsed = umbriel::parseIccProfile(bytes);
++  CHECK(parsed.colorimetry.has_value());
++  CHECK(parsed.hdrCalibration != nullptr);
++  if (!parsed.hdrCalibration) {
++    return;
++  }
++  float output[3]{};
++  const float input[3]{1.0F, 1.0F, 1.0F};
++  wlr_color_transform_eval(parsed.hdrCalibration.get(), output, input);
++  CHECK(closeTo(output[0], 0.97, 1e-3));
++  CHECK(closeTo(output[1], 1.0, 1e-3));
++  CHECK(closeTo(output[2], 1.0, 1e-3));
++  const float middle[3]{0.5F, 0.5F, 0.5F};
++  wlr_color_transform_eval(parsed.hdrCalibration.get(), output, middle);
++  CHECK(closeTo(output[0], 0.485, 1e-3));
++  CHECK(closeTo(output[1], 0.5, 1e-3));
++  CHECK(closeTo(output[2], 0.5, 1e-3));
++#endif
++}
++
+ UMBRIEL_TEST(iccVcgtOnlyProfilesAreRejected) {
+ #if !UMBRIEL_HAS_LCMS2
+   std::println("skip: built without lcms2");
+diff --git a/umbrielfx/types/scene/wlr_scene.c b/umbrielfx/types/scene/wlr_scene.c
+index e24d67cf..2ea63d46 100644
+--- a/umbrielfx/types/scene/wlr_scene.c
++++ b/umbrielfx/types/scene/wlr_scene.c
+@@ -6256,7 +6256,6 @@ static bool scene_output_combine_color_transforms(
+   struct wlr_color_transform* user_gamma = NULL;
+ 
+   if (img_desc != NULL) {
+-    assert(supplied == NULL);
+     struct wlr_color_primaries primaries_srgb;
+     wlr_color_primaries_from_named(&primaries_srgb, WLR_COLOR_NAMED_PRIMARIES_SRGB);
+     struct wlr_color_primaries primaries;
+@@ -6305,6 +6304,7 @@ static bool scene_output_combine_color_transforms(
+       color_matrix,
+       inv_eotf,
+       user_gamma,
++      img_desc != NULL ? supplied : NULL,
+   };
+   const size_t transforms_len = sizeof(transforms) / sizeof(transforms[0]);
+   if (!color_transform_compose(&combined, transforms, transforms_len)) {

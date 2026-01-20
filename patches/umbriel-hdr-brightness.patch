@@ -1,0 +1,456 @@
+diff --git a/docs/user/actions.md b/docs/user/actions.md
+index c75d2ae..d7e831f 100644
+--- a/docs/user/actions.md
++++ b/docs/user/actions.md
+@@ -287,6 +287,7 @@ Dragging windows between previews and creating workspaces by dropping into a gap
+ | `effect-window-set <name> [--window <window-id>]`     | Select a window preset/pool, or suppress with off      |
+ | `effect-window-toggle [<window-id>]`                  | Toggle window-slot suppression                         |
+ | `keyboard-layout-next`                                | Switch one keyboard to its next configured layout      |
++| `output-brightness <fraction> [--output <output>]`    | Set an output's live HDR brightness multiplier         |
+ | `output-disable <output>`                             | Remove an output from the desktop                      |
+ | `output-enable <output>`                              | Add an output to the desktop                           |
+ | `output-sdr-white <nits> [--output <output>]`         | Set an output's live SDR reference white in cd/m2      |
+diff --git a/docs/user/display-features.md b/docs/user/display-features.md
+index 5444745..cbed0f2 100644
+--- a/docs/user/display-features.md
++++ b/docs/user/display-features.md
+@@ -116,6 +116,8 @@ sdr_white = 203
+ 
+ While HDR is active, `sdr_white` sets the brightness of composed SDR content. It also sets the reference white of the HDR encoding advertised to Wayland applications through output descriptions and surface color preferences. Reloading the setting updates those descriptions and notifies applications. Outputs offering only SDR retain the nominal 80 cd/m² reference white.
+ 
++`umbriel msg output-brightness <fraction> [--output <output>]` applies a 0–1 multiplier to that reference white while HDR is active, matching the software brightness behavior used by KWin. For example, `0.5` selects half brightness without changing the configured `sdr_white`. This controls composed desktop brightness; HDR content keeps its absolute luminance and highlight headroom. `umbriel color --json` reports the multiplier as `brightness` and the resulting reference white as `sdr_white`.
++
+ On a supported output, `hdr = "auto"` advertises an HDR encoding before the display switches to HDR. This lets native Wayland Wine and Proton detect HDR support before submitting their first HDR frame. The output remains in SDR until fullscreen content supplies HDR metadata. The advertised target color volume continues to describe the current SDR or HDR destination, and `umbriel color` reports the physical output's active state.
+ 
+ An HDR encoding can carry SDR content. In automatic mode, a positive content peak (MaxCLL) at or below the surface's reference white keeps the output in SDR, unless the application also supplies HDR mastering luminance. This keeps SDR browser content from switching the monitor to HDR merely because the browser uses a PQ buffer. A zero or missing content peak remains unknown; Umbriel then uses the description's encoding and luminance headroom.
+diff --git a/src/config/keybind_parse.cpp b/src/config/keybind_parse.cpp
+index 4d15122..da3e0a1 100644
+--- a/src/config/keybind_parse.cpp
++++ b/src/config/keybind_parse.cpp
+@@ -310,6 +310,22 @@ namespace umbriel {
+       return SdrWhiteArg{.nits = nits, .output = std::string(split->output.value_or(std::string_view{}))};
+     }
+ 
++    std::optional<KeybindPayload> parseBrightnessWords(std::span<const std::string> words) {
++      const auto split = splitActionWords(words, kFlagOutput);
++      if (!split || split->positional.size() != 1) {
++        return std::nullopt;
++      }
++      const std::string_view text = split->positional.front();
++      double brightness = 0.0;
++      const auto [end, error] = std::from_chars(text.data(), text.data() + text.size(), brightness);
++      if (error != std::errc{} || end != text.data() + text.size() || !validOutputBrightness(brightness)) {
++        return std::nullopt;
++      }
++      return BrightnessArg{
++          .brightness = brightness, .output = std::string(split->output.value_or(std::string_view{}))
++      };
++    }
++
+     std::optional<KeybindPayload> parseWindowMoveToWords(std::span<const std::string> words) {
+       const auto split = splitActionWords(words, kFlagWindow);
+       if (!split || split->positional.size() != 3) {
+@@ -436,6 +452,8 @@ namespace umbriel {
+         {"layout-scroll-up", "", "Scroll the strip toward its start", KeybindAction::LayoutScrollUp},
+         {"layout-toggle-split", "", "Toggle the focused tile's dwindle split direction",
+          KeybindAction::LayoutToggleSplit},
++        {"output-brightness", "<fraction> [--output <output>]", "Set an output's live HDR brightness multiplier",
++         KeybindAction::OutputBrightness, ActionArgKind::Brightness},
+         {"output-disable", "<output>", "Remove an output from the desktop", KeybindAction::OutputDisable,
+          ActionArgKind::Output},
+         {"output-enable", "<output>", "Add an output to the desktop", KeybindAction::OutputEnable,
+@@ -710,6 +728,10 @@ namespace umbriel {
+ 
+   bool validSdrWhiteNits(double nits) { return std::isfinite(nits) && nits >= 80.0 && nits <= 1000.0; }
+ 
++  bool validOutputBrightness(double brightness) {
++    return std::isfinite(brightness) && brightness >= 0.0 && brightness <= 1.0;
++  }
++
+   uint32_t mouseButtonFromName(std::string_view name) {
+     const std::string lowered = toLower(name);
+     if (lowered == "mouseleft") {
+@@ -1002,6 +1024,8 @@ namespace umbriel {
+       }
+       case ActionArgKind::SdrWhite:
+         return parseSdrWhiteWords(words);
++      case ActionArgKind::Brightness:
++        return parseBrightnessWords(words);
+       case ActionArgKind::LayoutMode: {
+         auto mode = parseLayoutModeWords(words);
+         if (!mode) {
+diff --git a/src/config/keybind_parse.h b/src/config/keybind_parse.h
+index a47491b..61219f9 100644
+--- a/src/config/keybind_parse.h
++++ b/src/config/keybind_parse.h
+@@ -215,6 +215,7 @@ namespace umbriel {
+     ScratchpadWindowCyclePrevious,
+     LayoutToggleSplit,
+     OutputSdrWhite,
++    OutputBrightness,
+     WindowSetRegion,
+     WindowClearRegion,
+     SpawnFloating,
+@@ -299,6 +300,12 @@ namespace umbriel {
+     bool operator==(const SdrWhiteArg&) const = default;
+   };
+ 
++  struct BrightnessArg {
++    double brightness = 1.0;
++    std::string output; // empty = the preferred output
++    bool operator==(const BrightnessArg&) const = default;
++  };
++
+   struct EffectWindowArg {
+     std::string name; // empty = cycle the underlying pool
+     std::string id;   // empty = the focused owner
+@@ -328,7 +335,7 @@ namespace umbriel {
+   using KeybindPayload = std::variant<
+       std::monostate, SpawnArg, SubmapArg, FractionArg, WorkspaceArg, OutputArg, ScratchpadArg, WindowIdArg,
+       LayoutModeArg, ColumnDisplayArg, TabIndexArg, QuitArg, EffectWindowArg, EffectScreenArg, EffectCursorArg,
+-      SdrWhiteArg, WindowMoveToArg, WindowMoveByArg, WindowRegionArg, WorkspaceMoveToOutputArg>;
++      SdrWhiteArg, BrightnessArg, WindowMoveToArg, WindowMoveByArg, WindowRegionArg, WorkspaceMoveToOutputArg>;
+ 
+   struct Keybind {
+     // What triggers the bind.
+@@ -399,6 +406,7 @@ namespace umbriel {
+     CursorEffectSet,
+     CursorEffectCycle,
+     SdrWhite,
++    Brightness,
+     WindowMoveTo,
+     WindowMoveBy,
+   };
+@@ -453,6 +461,7 @@ namespace umbriel {
+   bool validActionFractionDelta(double delta);
+   // The span the config's `output.<name>.sdr_white` accepts.
+   bool validSdrWhiteNits(double nits);
++  bool validOutputBrightness(double brightness);
+ 
+   // Named action roots only; suppression and current-pool cycle have no named reference.
+   struct EffectActionReference {
+diff --git a/src/output/hdr_metadata.h b/src/output/hdr_metadata.h
+index 06d673b..1a78cc5 100644
+--- a/src/output/hdr_metadata.h
++++ b/src/output/hdr_metadata.h
+@@ -20,6 +20,10 @@ namespace umbriel {
+     bool operator==(const HdrStaticMetadata&) const = default;
+   };
+ 
++  [[nodiscard]] constexpr float brightnessAdjustedSdrWhite(float reference, float brightness) {
++    return 5.0F + (reference - 5.0F) * brightness;
++  }
++
+   // True when the coordinates form a usable, non-degenerate gamut with a
+   // positive white point.
+   [[nodiscard]] bool validDisplayPrimaries(const wlr_color_primaries& primaries);
+diff --git a/src/output/output.cpp b/src/output/output.cpp
+index e107138..6b29fa5 100644
+--- a/src/output/output.cpp
++++ b/src/output/output.cpp
+@@ -468,7 +468,12 @@ namespace umbriel {
+     return rule != nullptr ? rule->sdrWhite : 203.0F;
+   }
+ 
+-  float Output::sdrWhite() const { return m_runtimeSdrWhite.value_or(configuredSdrWhite()); }
++  float Output::sdrWhite() const {
++    const float reference = m_runtimeSdrWhite.value_or(configuredSdrWhite());
++    return brightnessAdjustedSdrWhite(reference, brightness());
++  }
++
++  float Output::brightness() const { return m_runtimeBrightness.value_or(1.0F); }
+ 
+   SdrTransfer Output::configuredSdrTransfer() const {
+     const OutputRule* rule = findOutputRule(config(), identity());
+@@ -651,7 +656,19 @@ namespace umbriel {
+     updateSceneSdrWhite();
+     markBlurBackgroundDirty();
+     m_server->updateColorPreferences();
+-    wlr_output_schedule_frame(m_output);
++    scheduleFullFrame();
++  }
++
++  void Output::setRuntimeBrightness(float value) {
++    if (m_runtimeBrightness && *m_runtimeBrightness == value) {
++      return;
++    }
++    m_runtimeBrightness = value;
++    kLog.info("output '{}': live brightness {:.0f}%", m_output->name, value * 100.0F);
++    updateSceneSdrWhite();
++    markBlurBackgroundDirty();
++    m_server->updateColorPreferences();
++    scheduleFullFrame();
+   }
+ 
+   int Output::configuredBitDepth() const {
+@@ -750,6 +767,8 @@ namespace umbriel {
+     }
+     const float level = hdrActive() ? sdrWhite() : 0.0F;
+     wlr_scene_output_set_sdr_white_level(m_sceneOutput, level);
++    // The wlroots cursor transform targets PQ's default 203-nit reference white.
++    wlr_output_set_cursor_luminance_multiplier(m_output, hdrActive() ? level / 203.0F : 1.0F);
+     updateSceneHdrWhitePoint(wlr_gamma_control_manager_v1_get_control(m_server->gammaManager(), m_output));
+   }
+ 
+@@ -1359,6 +1378,7 @@ namespace umbriel {
+ 
+   bool Output::applyOutputState() {
+     m_runtimeSdrWhite.reset();
++    m_runtimeBrightness.reset();
+     const bool previousDesktopEnabled = m_desktopEnabled;
+     const bool previousDpmsOff = m_dpmsOff;
+     m_desktopEnabled = configuredEnabled();
+diff --git a/src/output/output.h b/src/output/output.h
+index f60e36f..ac36547 100644
+--- a/src/output/output.h
++++ b/src/output/output.h
+@@ -128,6 +128,7 @@ namespace umbriel {
+     const std::string& hdrFallbackReason() const { return m_hdrFallbackReason; }
+     float configuredSdrWhite() const;
+     float sdrWhite() const;
++    float brightness() const;
+     SdrTransfer configuredSdrTransfer() const;
+     SdrGamut configuredSdrGamut() const;
+     // Configured characterization source: "none", "edid", or an ICC file path.
+@@ -153,6 +154,7 @@ namespace umbriel {
+     // that advertise it. Null when the curve is named or an exact power.
+     const SharedColorTransform& panelDecodeTransform() const { return m_panelDecodeTransform; }
+     void setRuntimeSdrWhite(float nits);
++    void setRuntimeBrightness(float brightness);
+     int configuredBitDepth() const;
+     const std::string& bitDepthFallbackReason() const { return m_bitDepthFallbackReason; }
+     bool configuredDirectScanoutEnabled() const;
+@@ -274,6 +276,7 @@ namespace umbriel {
+     void updateSdrGamutTransform(const OutputRule* rule, bool force);
+ 
+     Server* m_server = nullptr;
++    std::optional<float> m_runtimeBrightness;
+     wlr_output* m_output = nullptr;
+     float m_defaultScale = 1.0F;
+     std::optional<HdrStaticMetadata> m_hdrStaticMetadata;
+diff --git a/src/scene/cheatsheet_rows.cpp b/src/scene/cheatsheet_rows.cpp
+index 4d3a80f..6d09d23 100644
+--- a/src/scene/cheatsheet_rows.cpp
++++ b/src/scene/cheatsheet_rows.cpp
+@@ -313,6 +313,13 @@ namespace {
+           return std::format("{} {}", name, value);
+         }
+         return name;
++      case umbriel::ActionArgKind::Brightness:
++        if (const auto* arg = umbriel::payloadIf<umbriel::BrightnessArg>(bind)) {
++          std::string value = std::format("{:g}", arg->brightness);
++          appendFlag(value, "output", arg->output);
++          return std::format("{} {}", name, value);
++        }
++        return name;
+       case umbriel::ActionArgKind::WindowMoveTo:
+         if (const auto* moveTo = umbriel::payloadIf<umbriel::WindowMoveToArg>(bind); moveTo != nullptr) {
+           std::string val(umbriel::windowPositionAnchorName(moveTo->position.anchor));
+@@ -538,6 +545,7 @@ namespace {
+     case A::OutputEnable:
+     case A::OutputToggle:
+     case A::OutputSdrWhite:
++    case A::OutputBrightness:
+     case A::SessionQuit:
+     case A::Submap:
+     case A::CheatsheetToggle:
+diff --git a/src/server/action_request.cpp b/src/server/action_request.cpp
+index 2cbf085..2c9642a 100644
+--- a/src/server/action_request.cpp
++++ b/src/server/action_request.cpp
+@@ -360,6 +360,19 @@ namespace umbriel {
+         }
+         return arg;
+       }
++      case ActionArgKind::Brightness: {
++        BrightnessArg arg;
++        if (!fields.only({"brightness", "output"})
++            || !fields.number("brightness", arg.brightness)
++            || !fields.string("output", false, arg.output)) {
++          return std::nullopt;
++        }
++        if (!validOutputBrightness(arg.brightness)) {
++          fields.fail("\"brightness\" must be 0 to 1");
++          return std::nullopt;
++        }
++        return arg;
++      }
+       case ActionArgKind::LayoutMode:
+         return layoutPayload(fields);
+       case ActionArgKind::WindowMoveTo: {
+@@ -505,6 +518,9 @@ namespace umbriel {
+           } else if constexpr (std::is_same_v<Arg, SdrWhiteArg>) {
+             request["nits"] = arg.nits;
+             putIfSet(request, "output", arg.output);
++          } else if constexpr (std::is_same_v<Arg, BrightnessArg>) {
++            request["brightness"] = arg.brightness;
++            putIfSet(request, "output", arg.output);
+           } else if constexpr (std::is_same_v<Arg, WindowMoveToArg>) {
+             request["anchor"] = windowPositionAnchorName(arg.position.anchor);
+             request["x"] = arg.position.x;
+diff --git a/src/server/actions.cpp b/src/server/actions.cpp
+index ec62695..5e173dd 100644
+--- a/src/server/actions.cpp
++++ b/src/server/actions.cpp
+@@ -649,6 +649,30 @@ namespace umbriel {
+       return true;
+     }
+ 
++    bool actionOutputBrightness(Server& server, const Keybind& bind, std::string* error) {
++      const auto* arg = payloadIf<BrightnessArg>(bind);
++      if (arg == nullptr) {
++        return reject(error, "action carries no brightness multiplier");
++      }
++
++      Output* output = nullptr;
++      if (arg->output.empty()) {
++        output = server.outputFromWlr(server.preferredOutput());
++      } else {
++        for (const auto& candidate : server.outputs()) {
++          if (outputNameMatch(candidate->identity(), arg->output) != OutputNameMatch::None) {
++            output = candidate.get();
++            break;
++          }
++        }
++      }
++      if (output == nullptr) {
++        return reject(error, arg->output.empty() ? "no focused output" : "unknown output: " + arg->output);
++      }
++      output->setRuntimeBrightness(static_cast<float>(arg->brightness));
++      return true;
++    }
++
+     bool actionKeyboardLayoutNext(Server& server, const Keybind& /*bind*/, std::string* /*error*/) {
+       return server.cycleKeyboardLayout();
+     }
+@@ -2396,6 +2420,7 @@ namespace umbriel {
+         &actionScratchpadWindowCycle<-1>,
+         &actionLayoutToggleSplit,
+         &actionOutputSdrWhite,
++        &actionOutputBrightness,
+         &actionWindowSetRegion,
+         &actionWindowClearRegion,
+         &actionSpawn,
+diff --git a/src/server/ipc_commands.cpp b/src/server/ipc_commands.cpp
+index 45b2d43..3f25248 100644
+--- a/src/server/ipc_commands.cpp
++++ b/src/server/ipc_commands.cpp
+@@ -1176,6 +1176,7 @@ namespace umbriel {
+           {"transfer_function", description != nullptr ? transferFunctionName(description->transfer_function) : "none"},
+           {"primaries", description != nullptr ? primariesName(description->primaries) : "none"},
+           {"sdr_white", output->sdrWhite()},
++          {"brightness", output->brightness()},
+           {"sdr_transfer", output->configuredSdrTransfer() == SdrTransfer::Srgb ? "srgb" : "gamma22"},
+           {"color_profile", output->configuredColorProfile()},
+           {"color_profile_resolved", output->resolvedColorProfile()},
+diff --git a/tests/unit/hdr_metadata.cpp b/tests/unit/hdr_metadata.cpp
+index d9bfe9b..208a709 100644
+--- a/tests/unit/hdr_metadata.cpp
++++ b/tests/unit/hdr_metadata.cpp
+@@ -100,6 +100,12 @@ UMBRIEL_TEST(hdrDescriptionFallsBackToBt2020TargetPrimaries) {
+   CHECK_EQ(description.max_fall, 0.0);
+ }
+ 
++UMBRIEL_TEST(brightnessScalesReferenceWhiteWithoutTouchingHdrHeadroom) {
++  CHECK_NEAR(umbriel::brightnessAdjustedSdrWhite(203.0F, 1.0F), 203.0F, 1e-6);
++  CHECK_NEAR(umbriel::brightnessAdjustedSdrWhite(203.0F, 0.5F), 104.0F, 1e-6);
++  CHECK_NEAR(umbriel::brightnessAdjustedSdrWhite(500.0F, 0.0F), 5.0F, 1e-6);
++}
++
+ UMBRIEL_TEST(nonHdrEdidDoesNotProduceStaticMetadata) {
+   std::array<uint8_t, 128> edid{};
+   CHECK(!umbriel::hdrStaticMetadataFromEdid(edid).has_value());
+diff --git a/tests/unit/ipc_commands.cpp b/tests/unit/ipc_commands.cpp
+index b3bbc32..271e353 100644
+--- a/tests/unit/ipc_commands.cpp
++++ b/tests/unit/ipc_commands.cpp
+@@ -490,6 +490,8 @@ namespace {
+       return {"", " skip-confirmation"};
+     case ActionArgKind::SdrWhite:
+       return {" 200", " 300 --output DP-1"};
++    case ActionArgKind::Brightness:
++      return {" 0.5", " 1 --output DP-1"};
+     case ActionArgKind::LayoutMode:
+       return {" master", " toggle", " toggle scrolling master"};
+     case ActionArgKind::WindowMoveTo:
+diff --git a/tests/unit/keybind_parse.cpp b/tests/unit/keybind_parse.cpp
+index 956c86c..361cd3c 100644
+--- a/tests/unit/keybind_parse.cpp
++++ b/tests/unit/keybind_parse.cpp
+@@ -669,6 +669,28 @@ UMBRIEL_TEST(rejectsMalformedOutputSdrWhiteArguments) {
+   CHECK(!parseAction("output-sdr-white -203", bind));
+ }
+ 
++UMBRIEL_TEST(parsesOutputBrightnessAction) {
++  Keybind bind;
++  CHECK(parseAction("output-brightness 0.5 --output eDP-2", bind));
++  CHECK(bind.action == KeybindAction::OutputBrightness);
++  const auto* arg = umbriel::payloadIf<umbriel::BrightnessArg>(bind);
++  CHECK(arg != nullptr);
++  if (arg == nullptr) {
++    return;
++  }
++  CHECK_NEAR(arg->brightness, 0.5, 1e-9);
++  CHECK_EQ(arg->output, std::string{"eDP-2"});
++
++  CHECK(parseAction("output-brightness 0", bind));
++  CHECK(parseAction("output-brightness 1", bind));
++  CHECK(!parseAction("output-brightness", bind));
++  CHECK(!parseAction("output-brightness -0.1", bind));
++  CHECK(!parseAction("output-brightness 1.1", bind));
++  CHECK(!parseAction("output-brightness nan", bind));
++  CHECK(!parseAction("output-brightness inf", bind));
++  CHECK(!parseAction("output-brightness 0.5 eDP-2", bind));
++}
++
+ UMBRIEL_TEST(parsesOptionalScratchpadActions) {
+   const auto scratchpadOf = [](const Keybind& bind) {
+     const auto* arg = umbriel::payloadIf<umbriel::ScratchpadArg>(bind);
+@@ -798,6 +820,9 @@ UMBRIEL_TEST(payloadAlternativeMatchesTheDeclaredArgKind) {
+     case ActionArgKind::SdrWhite:
+       input += " 200 --output DP-1";
+       break;
++    case ActionArgKind::Brightness:
++      input += " 0.5 --output DP-1";
++      break;
+     case ActionArgKind::WindowId:
+       input += " abc";
+       break;
+@@ -871,6 +896,9 @@ UMBRIEL_TEST(payloadAlternativeMatchesTheDeclaredArgKind) {
+     case ActionArgKind::SdrWhite:
+       CHECK(umbriel::payloadIf<umbriel::SdrWhiteArg>(bind) != nullptr);
+       break;
++    case ActionArgKind::Brightness:
++      CHECK(umbriel::payloadIf<umbriel::BrightnessArg>(bind) != nullptr);
++      break;
+     case ActionArgKind::WindowMoveTo:
+       CHECK(umbriel::payloadIf<umbriel::WindowMoveToArg>(bind) != nullptr);
+       break;
+@@ -955,6 +983,9 @@ UMBRIEL_TEST(everyActionSpecRoundTripsThroughParseAction) {
+     case ActionArgKind::SdrWhite:
+       input += " 200 --output DP-1";
+       break;
++    case ActionArgKind::Brightness:
++      input += " 0.5 --output DP-1";
++      break;
+     case ActionArgKind::WindowId:
+       input += " abc";
+       break;
+@@ -1117,6 +1148,8 @@ UMBRIEL_TEST(everyAdvertisedActionParsesWithItsDeclaredArgument) {
+       return " skip-confirmation";
+     case ActionArgKind::SdrWhite:
+       return " 200 --output DP-1";
++    case ActionArgKind::Brightness:
++      return " 0.5 --output DP-1";
+     case ActionArgKind::WindowMoveTo:
+       return " center 1 1";
+     case ActionArgKind::WindowMoveBy:
+@@ -1173,6 +1206,8 @@ UMBRIEL_TEST(everyAdvertisedActionParsesWithItsDeclaredArgument) {
+       return "<index>";
+     case ActionArgKind::SdrWhite:
+       return "<nits> [--output <output>]";
++    case ActionArgKind::Brightness:
++      return "<fraction> [--output <output>]";
+     case ActionArgKind::SkipConfirmation:
+       return "[skip-confirmation]";
+     case ActionArgKind::WindowMoveTo:

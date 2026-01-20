@@ -1,0 +1,77 @@
+diff --git a/include/wlr/types/wlr_output.h b/include/wlr/types/wlr_output.h
+index 4485b36..3e37c7a 100644
+--- a/include/wlr/types/wlr_output.h
++++ b/include/wlr/types/wlr_output.h
+@@ -271,6 +271,7 @@ struct wlr_output {
+ 		struct wlr_output_image_description image_description_value;
+ 		struct wlr_color_transform *color_transform;
+ 		struct wlr_color_primaries default_primaries_value;
++		float cursor_luminance_multiplier;
+ 	} WLR_PRIVATE;
+ };
+ 
+@@ -429,6 +430,11 @@ void wlr_output_lock_attach_render(struct wlr_output *output, bool lock);
+  * a lock.
+  */
+ void wlr_output_lock_software_cursors(struct wlr_output *output, bool lock);
++/**
++ * Set a linear-light luminance multiplier for hardware cursor buffers.
++ * This does not affect cursor position updates or require software rendering.
++ */
++void wlr_output_set_cursor_luminance_multiplier(struct wlr_output *output, float multiplier);
+ /**
+  * Render software cursors. The damage is in buffer-local coordinate space.
+  *
+diff --git a/types/output/cursor.c b/types/output/cursor.c
+index 5e93b0b..ecc4be8 100644
+--- a/types/output/cursor.c
++++ b/types/output/cursor.c
+@@ -1,5 +1,6 @@
+ #include <assert.h>
+ #include <drm_fourcc.h>
++#include <math.h>
+ #include <stdlib.h>
+ #include <wlr/interfaces/wlr_output.h>
+ #include <wlr/render/allocator.h>
+@@ -517,6 +518,7 @@ bool output_cursor_refresh_color_transform(struct wlr_output_cursor *output_curs
+ 	struct wlr_color_luminances dst_lum;
+ 	wlr_color_transfer_function_get_default_luminance(img_desc->transfer_function, &dst_lum);
+ 	float luminance_multiplier = dst_lum.reference / dst_lum.max;
++	luminance_multiplier *= output_cursor->output->cursor_luminance_multiplier;
+ 	for (int i = 0; i < 9; ++i) {
+ 		matrix[i] *= luminance_multiplier;
+ 	}
+@@ -536,3 +538,21 @@ bool output_cursor_refresh_color_transform(struct wlr_output_cursor *output_curs
+ 	wlr_color_transform_unref(transforms[1]);
+ 	return output_cursor->color_transform != NULL;
+ }
++
++void wlr_output_set_cursor_luminance_multiplier(struct wlr_output *output, float multiplier) {
++	if (output == NULL || !isfinite(multiplier) || multiplier < 0) {
++		return;
++	}
++	if (output->cursor_luminance_multiplier == multiplier) {
++		return;
++	}
++	output->cursor_luminance_multiplier = multiplier;
++
++	struct wlr_output_cursor *cursor;
++	wl_list_for_each(cursor, &output->cursors, link) {
++		output_cursor_refresh_color_transform(cursor, output->image_description);
++	}
++	if (output->hardware_cursor != NULL) {
++		output_cursor_attempt_hardware(output->hardware_cursor);
++	}
++}
+diff --git a/types/output/output.c b/types/output/output.c
+index 3715950..19ddde4 100644
+--- a/types/output/output.c
++++ b/types/output/output.c
+@@ -356,6 +356,7 @@ void wlr_output_init(struct wlr_output *output, struct wlr_backend *backend,
+ 		.scale = 1,
+ 		.commit_seq = 0,
+ 	};
++	output->cursor_luminance_multiplier = 1.0F;
+ 
+ 	wl_list_init(&output->modes);
+ 	wl_list_init(&output->cursors);

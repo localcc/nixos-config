@@ -1,0 +1,22 @@
+diff --git a/src/main.cpp b/src/main.cpp
+--- a/src/main.cpp
++++ b/src/main.cpp
+@@ -423,4 +423,17 @@ int main(int argc, char** argv) {
+     kLog.info("starting umbriel version={} commit={}", umbriel::build_info::version(), umbriel::build_info::revision());
+     umbriel::loadConfig(configPath);
++    const char* inheritedEglVendors = std::getenv("__EGL_VENDOR_LIBRARY_FILENAMES");
++    const std::optional<std::string> eglVendors =
++        inheritedEglVendors != nullptr ? std::optional<std::string>(inheritedEglVendors) : std::nullopt;
++    setenv(
++        "__EGL_VENDOR_LIBRARY_FILENAMES",
++        "/run/opengl-driver/share/glvnd/egl_vendor.d/10_nvidia.json:/run/opengl-driver/share/glvnd/egl_vendor.d/50_mesa.json",
++        true
++    );
+     umbriel::Server server;
++    if (eglVendors) {
++      setenv("__EGL_VENDOR_LIBRARY_FILENAMES", eglVendors->c_str(), true);
++    } else {
++      unsetenv("__EGL_VENDOR_LIBRARY_FILENAMES");
++    }
+ 
+     // SIGINT and SIGTERM are handled on the event loop by the server itself.

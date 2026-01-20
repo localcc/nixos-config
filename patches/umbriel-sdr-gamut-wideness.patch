@@ -1,0 +1,868 @@
+diff --git a/docs/user/display-features.md b/docs/user/display-features.md
+index 5444745..8d9b83e 100644
+--- a/docs/user/display-features.md
++++ b/docs/user/display-features.md
+@@ -132,6 +132,17 @@ sdr_transfer = "srgb"
+ 
+ The choice applies on reload and only while that output uses HDR (PQ). It also keeps effect color controls and SDR capture encoding consistent with the chosen curve. Explicit client color descriptions keep their declared transfer function, including piecewise sRGB, gamma 2.2, PQ, and linear content. The display's PQ encoding and normal SDR rendering stay unchanged. Run `umbriel color` to inspect each output's configured `sdr_transfer` choice, which stays inert while the output renders SDR.
+ 
++Set `sdr_gamut_wideness` to adjust SDR content saturation on an HDR output without changing native HDR content:
++
++```toml
++[output.HDMI-A-1]
++hdr = "on"
++color_profile = "edid"
++sdr_gamut_wideness = 0.65
++```
++
++Values range from 0 to 1. The default 0 preserves the existing rendering bit-for-bit; 1 undoes strict sRGB gamut limiting and selects the panel's native saturation, with intermediate values interpolating the source primaries. The ICC or EDID characterization loaded by `color_profile` supplies the panel primaries when available, otherwise the output's native primaries are used. Only untagged or sRGB-primaries SDR content and compositor colors are adjusted before linear blending; explicit non-sRGB conversion, PQ, and scRGB/linear content are unchanged, as are non-HDR outputs and the final BT.2020/PQ conversion. White remains unchanged. While active on HDR, composition and software cursors are required so hardware planes cannot bypass the adjustment. `umbriel color --json` reports the configured value as `sdr_gamut_wideness`.
++
+ `sdr_white` can also be selected for one running output without editing the configuration:
+ 
+ ```sh
+diff --git a/docs/user/outputs.md b/docs/user/outputs.md
+index 18d321c..5f816b2 100644
+--- a/docs/user/outputs.md
++++ b/docs/user/outputs.md
+@@ -53,6 +53,7 @@ Locking the session or switching away from its active VT revokes outstanding lea
+ | `sdr_transfer`                             | string                            | `"gamma22"`  | Transfer curve for untagged SDR on HDR outputs: `"gamma22"` or `"srgb"`.                              |
+ | `color_profile`                            | string                            | `"none"`     | SDR panel characterization: `"none"`, `"edid"`, or a path to an ICC profile.                          |
+ | `sdr_gamut`                                | string                            | `"native"`   | SDR gamut policy while a characterization is active: `"native"` or `"srgb"`.                          |
++| `sdr_gamut_wideness`                       | float                             | `0`          | SDR content saturation on HDR outputs, from 0 (sRGB) to 1 (native panel gamut).                      |
+ | `bit_depth`                                | int                               | `8`          | Render bit depth for SDR output: `8` or `10`.                                                         |
+ | `workspaces`                               | int, string array, or `"dynamic"` | `"dynamic"`  | Workspace inventory for this output.                                                                  |
+ | `min_workspaces`                           | int                               | `1`          | Minimum count for a dynamic output.                                                                   |
+@@ -157,7 +158,7 @@ Accepted values are `normal`, `90`, `180`, `270`, `flipped`, `flipped-90`, `flip
+ 
+ ### HDR, VRR, and tearing
+ 
+-The `direct_scanout`, `vrr`, `tearing`, `hdr`, `sdr_white`, `sdr_transfer`, `color_profile`, `sdr_gamut`, and `bit_depth` keys are described in [HDR, VRR, and tearing](display-features.md).
++The `direct_scanout`, `vrr`, `tearing`, `hdr`, `sdr_white`, `sdr_transfer`, `color_profile`, `sdr_gamut`, `sdr_gamut_wideness`, and `bit_depth` keys are described in [HDR, VRR, and tearing](display-features.md).
+ 
+ ### Window capture resolution
+ 
+diff --git a/src/config/change.cpp b/src/config/change.cpp
+index ff9945c..7f5233b 100644
+--- a/src/config/change.cpp
++++ b/src/config/change.cpp
+@@ -54,6 +54,7 @@ namespace umbriel {
+           && lhs.colorProfile == rhs.colorProfile
+           && lhs.colorProfileMtime == rhs.colorProfileMtime
+           && lhs.sdrGamut == rhs.sdrGamut
++          && lhs.sdrGamutWideness == rhs.sdrGamutWideness
+           && lhs.bitDepth == rhs.bitDepth;
+     }
+ 
+diff --git a/src/config/config.h b/src/config/config.h
+index 40fb925..200654c 100644
+--- a/src/config/config.h
++++ b/src/config/config.h
+@@ -361,6 +361,7 @@ namespace umbriel {
+     std::string colorProfile = "none";
+     std::int64_t colorProfileMtime = 0;
+     SdrGamut sdrGamut = SdrGamut::Native;
++    float sdrGamutWideness = 0.0F;
+     std::optional<std::string> screenEffect;     // "off" disables the default
+     std::optional<std::string> screenCastEffect; // "off" disables effects.screen_cast here
+     // Render bit depth for SDR output: 8 (default) or 10 for 10-bit SDR.
+diff --git a/src/config/fields_output.cpp b/src/config/fields_output.cpp
+index 97faea1..5ae05da 100644
+--- a/src/config/fields_output.cpp
++++ b/src/config/fields_output.cpp
+@@ -236,6 +236,7 @@ namespace umbriel {
+               "sdr_gamut", &O::sdrGamut,
+               {{.name = "srgb", .value = SdrGamut::Srgb}, {.name = "native", .value = SdrGamut::Native}}
+           ),
++          registry::real("sdr_gamut_wideness", 0.0, 1.0, &O::sdrGamutWideness),
+           custom<O>(
+               "bit_depth", KeyDescription("int").withRange(8, 10),
+               [](const toml::node& node, const std::string& path, O& target, registry::ReadContext&) {
+diff --git a/src/output/colorimetry.cpp b/src/output/colorimetry.cpp
+index 3f722ab..ce5df68 100644
+--- a/src/output/colorimetry.cpp
++++ b/src/output/colorimetry.cpp
+@@ -269,6 +269,31 @@ namespace umbriel {
+     }
+   }
+ 
++  void sdrGamutWidenessMatrix(const wlr_color_primaries& panel, float wideness, float matrix[9]) {
++    float strictFloat[9];
++    float wideFloat[9];
++    sdrGamutMatrix(panel, 0.0F, strictFloat);
++    sdrGamutMatrix(panel, wideness, wideFloat);
++    double strict[9];
++    double inverse[9];
++    for (size_t index = 0; index < 9; ++index) {
++      strict[index] = strictFloat[index];
++    }
++    if (!color_detail::invert3x3(strict, inverse)) {
++      identityMatrix(matrix);
++      return;
++    }
++    double wide[9];
++    double composed[9];
++    for (size_t index = 0; index < 9; ++index) {
++      wide[index] = wideFloat[index];
++    }
++    multiplyMatrix3(inverse, wide, composed);
++    for (size_t index = 0; index < 9; ++index) {
++      matrix[index] = static_cast<float>(composed[index]);
++    }
++  }
++
+   bool adaptableWhitePoint(float x, float y) {
+     if (!std::isfinite(x) || !std::isfinite(y) || y <= 0.0F) {
+       return false;
+diff --git a/src/output/colorimetry.h b/src/output/colorimetry.h
+index 1f6c004..8cff5d4 100644
+--- a/src/output/colorimetry.h
++++ b/src/output/colorimetry.h
+@@ -95,6 +95,9 @@ namespace umbriel {
+   // at runtime yet.
+   void sdrGamutMatrix(const wlr_color_primaries& panel, float wideness, float matrix[9]);
+ 
++  // SDR content-only wideness: interpolated SDR primaries -> working sRGB.
++  void sdrGamutWidenessMatrix(const wlr_color_primaries& panel, float wideness, float matrix[9]);
++
+   // The supplied scene transform for SDR gamut mapping: one matrix stage
+   // (sRGB -> panel, wideness 0) followed by the panel's encode stage — the
+   // named inverse-EOTF for named curves, or an analytic gamma 2.2 stage with
+diff --git a/src/output/output.cpp b/src/output/output.cpp
+index 6b9187f..2c00111 100644
+--- a/src/output/output.cpp
++++ b/src/output/output.cpp
+@@ -480,6 +480,11 @@ namespace umbriel {
+     return rule != nullptr ? rule->sdrGamut : SdrGamut::Native;
+   }
+ 
++  float Output::configuredSdrGamutWideness() const {
++    const OutputRule* rule = findOutputRule(config(), identity());
++    return rule != nullptr ? rule->sdrGamutWideness : 0.0F;
++  }
++
+   std::string Output::configuredColorProfile() const {
+     const OutputRule* rule = findOutputRule(config(), identity());
+     return rule != nullptr ? rule->colorProfile : "none";
+@@ -788,6 +793,22 @@ namespace umbriel {
+     // profile's mtime and the EDID fingerprint, so only real changes may
+     // re-read and rebuild. Force stays reserved for the mode-change path.
+     updateSdrGamutTransform(rule, false);
++    const float wideness = configuredSdrGamutWideness();
++    float gamutMatrix[9];
++    if (wideness > 0.0F) {
++      wlr_color_primaries srgb;
++      const wlr_color_primaries* panel =
++          m_panelColorimetry ? &m_panelColorimetry->primaries : m_output->default_primaries;
++      if (panel == nullptr) {
++        wlr_color_primaries_from_named(&srgb, WLR_COLOR_NAMED_PRIMARIES_SRGB);
++        panel = &srgb;
++      }
++      sdrGamutWidenessMatrix(*panel, wideness, gamutMatrix);
++    }
++    if (!wlr_scene_output_set_sdr_gamut_matrix(m_sceneOutput, wideness > 0.0F ? gamutMatrix : nullptr)) {
++      kLog.error("output '{}': failed to apply SDR gamut wideness", m_output->name);
++      return false;
++    }
+     const auto sdrTransfer = configuredSdrTransfer() == SdrTransfer::Srgb ? WLR_COLOR_TRANSFER_FUNCTION_SRGB
+                                                                           : WLR_COLOR_TRANSFER_FUNCTION_GAMMA22;
+     if (!wlr_scene_output_set_sdr_transfer_function(m_sceneOutput, sdrTransfer)) {
+diff --git a/src/output/output.h b/src/output/output.h
+index 410d97c..78d0b0c 100644
+--- a/src/output/output.h
++++ b/src/output/output.h
+@@ -130,6 +130,7 @@ namespace umbriel {
+     float sdrWhite() const;
+     SdrTransfer configuredSdrTransfer() const;
+     SdrGamut configuredSdrGamut() const;
++    float configuredSdrGamutWideness() const;
+     // Configured characterization source: "none", "edid", or an ICC file path.
+     std::string configuredColorProfile() const;
+     // Resolved characterization source: "none" when nothing characterized the
+diff --git a/src/server/ipc_commands.cpp b/src/server/ipc_commands.cpp
+index 45b2d43..3bf1ae8 100644
+--- a/src/server/ipc_commands.cpp
++++ b/src/server/ipc_commands.cpp
+@@ -662,8 +662,9 @@ namespace umbriel {
+         const std::string configuredProfile = output.value("color_profile", "none");
+         const std::string resolvedProfile = output.value("color_profile_resolved", configuredProfile);
+         std::println(
+-            "  color profile: {} (resolved {}), SDR gamut: {}, mapping staged: {}", configuredProfile, resolvedProfile,
+-            output.value("sdr_gamut", "native"), output.value("sdr_gamut_staged", false) ? "yes" : "no"
++            "  color profile: {} (resolved {}), SDR gamut: {}, mapping staged: {}, SDR wideness: {}", configuredProfile,
++            resolvedProfile, output.value("sdr_gamut", "native"),
++            output.value("sdr_gamut_staged", false) ? "yes" : "no", output.value("sdr_gamut_wideness", 0.0)
+         );
+         // A daemon that predates the characterization fields omits these keys,
+         // so the printer degrades to the inert wording instead of throwing.
+@@ -1183,6 +1184,7 @@ namespace umbriel {
+           // True while the characterized SDR gamut transform is staged on the
+           // frame path ("native" stages nothing, pixels stay pass-through).
+           {"sdr_gamut_staged", output->stagedSdrGamutTransform() != nullptr},
++          {"sdr_gamut_wideness", output->configuredSdrGamutWideness()},
+           {"bit_depth", output->configuredBitDepth()},
+           {"bit_depth_active", output->bitDepthActive()},
+           {"bit_depth_fallback_reason", output->bitDepthFallbackReason()},
+diff --git a/tests/unit/colorimetry.cpp b/tests/unit/colorimetry.cpp
+index 7e19920..71da365 100644
+--- a/tests/unit/colorimetry.cpp
++++ b/tests/unit/colorimetry.cpp
+@@ -375,6 +375,32 @@ UMBRIEL_TEST(sdrGamutMatrixNativeWidenessIsIdentity) {
+   }
+ }
+ 
++UMBRIEL_TEST(sdrGamutWidenessMatrixComposesInterpolatedSourceIntoWorkingSrgb) {
++  const auto panel = displayP3Primaries();
++  float strict[9];
++  umbriel::sdrGamutMatrix(panel, 0.0F, strict);
++  for (const float wideness : {0.0F, 0.5F, 1.0F}) {
++    float wide[9];
++    float matrix[9];
++    umbriel::sdrGamutMatrix(panel, wideness, wide);
++    umbriel::sdrGamutWidenessMatrix(panel, wideness, matrix);
++    for (size_t row = 0; row < 3; ++row) {
++      for (size_t column = 0; column < 3; ++column) {
++        float composed = 0.0F;
++        for (size_t inner = 0; inner < 3; ++inner) {
++          composed += strict[row * 3 + inner] * matrix[inner * 3 + column];
++        }
++        CHECK(closeTo(composed, wide[row * 3 + column], 1e-4));
++      }
++    }
++    float white = 0.0F;
++    for (size_t column = 0; column < 3; ++column) {
++      white += matrix[column];
++    }
++    CHECK(closeTo(white, 1.0F, 1e-4));
++  }
++}
++
+ UMBRIEL_TEST(trcEncodeBakingSeparatesGamma22FromSrgb) {
+   const umbriel::PanelTransfer gamma22{.kind = umbriel::PanelTransfer::Kind::Gamma22, .encode = {}};
+   const umbriel::PanelTransfer srgb{.kind = umbriel::PanelTransfer::Kind::Srgb, .encode = {}};
+diff --git a/tests/unit/config_change.cpp b/tests/unit/config_change.cpp
+index e1b7085..cf59b0a 100644
+--- a/tests/unit/config_change.cpp
++++ b/tests/unit/config_change.cpp
+@@ -669,6 +669,22 @@ UMBRIEL_TEST(outputSdrTransferReloadOnlyRefreshesOutputState) {
+   CHECK(!ConfigEffects::between(after, after).any());
+ }
+ 
++UMBRIEL_TEST(outputSdrGamutWidenessReloadOnlyRefreshesOutputState) {
++  Config before;
++  OutputRule original;
++  original.name = "HEADLESS-1";
++  before.outputs.push_back(original);
++
++  Config after = before;
++  after.outputs[0].sdrGamutWideness = 0.65F;
++  CHECK(ConfigChange::between(before, after).outputs);
++  const ConfigEffects changed = ConfigEffects::between(before, after);
++  CHECK(changed.outputState);
++  CHECK_EQ(changed.summary(), std::string{"output state"});
++  CHECK(ConfigEffects::between(after, before).outputState);
++  CHECK(!ConfigEffects::between(after, after).any());
++}
++
+ UMBRIEL_TEST(outputColorProfileReloadOnlyRefreshesOutputState) {
+   Config before;
+   OutputRule original;
+diff --git a/tests/unit/config_load.cpp b/tests/unit/config_load.cpp
+index d9242c9..f776dea 100644
+--- a/tests/unit/config_load.cpp
++++ b/tests/unit/config_load.cpp
+@@ -1879,6 +1879,35 @@ UMBRIEL_TEST(outputSdrTransferRejectsInvalidValuesWithoutUnknownKeyWarnings) {
+   }
+ }
+ 
++UMBRIEL_TEST(outputSdrGamutWidenessLoadsResetsAndClampsToRange) {
++  const TempConfig file;
++  ConfigStore& store = umbriel::configStore();
++  store.setRootPath(file.path(), true);
++
++  file.write("[output.DP-1]\nsdr_gamut_wideness = 0.65\n");
++  CHECK(store.reload().success);
++  CHECK_EQ(store.config().outputs[0].sdrGamutWideness, 0.65F);
++  CHECK(!containsDiagnostic(store, "output.DP-1.sdr_gamut_wideness"));
++
++  file.write("[output.DP-1]\nsdr_gamut_wideness = 1.1\n");
++  CHECK(store.reload().success);
++  CHECK_EQ(store.config().outputs[0].sdrGamutWideness, 1.0F);
++  file.write("[output.DP-1]\nsdr_gamut_wideness = -0.1\n");
++  CHECK(store.reload().success);
++  CHECK_EQ(store.config().outputs[0].sdrGamutWideness, 0.0F);
++
++  file.write("[output.DP-1]\nsdr_gamut_wideness = \"wide\"\n");
++  CHECK(store.reload().success);
++  CHECK_EQ(store.config().outputs[0].sdrGamutWideness, 0.0F);
++  CHECK(containsDiagnostic(store, "ignoring output.DP-1.sdr_gamut_wideness"));
++
++  file.write("[output.DP-1]\nsdr_gamut_wideness = 0.65\n");
++  CHECK(store.reload().success);
++  file.write("[output.DP-1]\n");
++  CHECK(store.reload().success);
++  CHECK_EQ(store.config().outputs[0].sdrGamutWideness, 0.0F);
++}
++
+ UMBRIEL_TEST(outputColorProfileLoadsDefaultsEdidAndPaths) {
+   const TempConfig file;
+   ConfigStore& store = umbriel::configStore();
+diff --git a/tests/unit/config_schema.cpp b/tests/unit/config_schema.cpp
+index 7e2b6b3..7105559 100644
+--- a/tests/unit/config_schema.cpp
++++ b/tests/unit/config_schema.cpp
+@@ -298,6 +298,21 @@ UMBRIEL_TEST(outputSdrGamutSchemaListsCanonicalValuesAndDefault) {
+   CHECK(found);
+ }
+ 
++UMBRIEL_TEST(outputSdrGamutWidenessSchemaListsRangeAndDefault) {
++  const auto descriptions = umbriel::registry::describeConfig(umbriel::Config{});
++  bool found = false;
++  for (const auto& key : descriptions) {
++    if (key.path == "output.<name>.sdr_gamut_wideness") {
++      found = true;
++      CHECK_EQ(key.type, std::string_view{"float"});
++      CHECK(key.min == 0.0);
++      CHECK(key.max == 1.0);
++      CHECK(key.defaultValue == 0.0);
++    }
++  }
++  CHECK(found);
++}
++
+ UMBRIEL_TEST(effectPoolSchemaReportsMembersPoliciesAndRequiredKind) {
+   const auto descriptions = umbriel::registry::describeConfig(umbriel::Config{});
+   bool kind = false;
+diff --git a/tests/unit/ipc_commands.cpp b/tests/unit/ipc_commands.cpp
+index b3bbc32..620ae53 100644
+--- a/tests/unit/ipc_commands.cpp
++++ b/tests/unit/ipc_commands.cpp
+@@ -66,6 +66,7 @@ namespace {
+         {"color_profile", "none"},
+         {"sdr_gamut", "native"},
+         {"sdr_gamut_staged", false},
++        {"sdr_gamut_wideness", 0.0},
+         {"panel_primaries", nullptr},
+         {"panel_transfer", nullptr},
+         {"bit_depth", 8},
+diff --git a/umbrielfx/include/umbrielfx/render/pass.h b/umbrielfx/include/umbrielfx/render/pass.h
+index 8967649..f7f1f31 100644
+--- a/umbrielfx/include/umbrielfx/render/pass.h
++++ b/umbrielfx/include/umbrielfx/render/pass.h
+@@ -38,6 +38,8 @@ struct fx_gles_render_pass {
+   // SDR content is authored for; any other target keeps sRGB. Without a color
+   // transform it is also the target encoding.
+   enum wlr_color_transfer_function sdr_tf;
++  bool has_sdr_gamut_matrix;
++  float sdr_gamut_matrix[9];
+   GLuint output_lut;
+   float output_lut_dim;
+   pixman_region32_t updated_region;
+diff --git a/umbrielfx/include/umbrielfx/types/wlr_scene.h b/umbrielfx/include/umbrielfx/types/wlr_scene.h
+index 91714d4..2fc7bb0 100644
+--- a/umbrielfx/include/umbrielfx/types/wlr_scene.h
++++ b/umbrielfx/include/umbrielfx/types/wlr_scene.h
+@@ -424,6 +424,8 @@ struct wlr_scene_output {
+     float hdr_white_point[3];
+     bool hdr_white_point_active;
+     bool hdr_white_point_cursor_locked;
++    bool sdr_gamut_matrix_active;
++    bool sdr_gamut_matrix_cursor_locked;
+     struct wl_listener output_destroy;
+     bool capture_exclusion_active;
+   } WLR_PRIVATE;
+@@ -1158,6 +1160,14 @@ bool wlr_scene_output_set_sdr_transfer_function(
+     struct wlr_scene_output* scene_output, enum wlr_color_transfer_function transfer_function
+ );
+ 
++/**
++ * Set the SDR-only gamut matrix applied before linear blending on PQ outputs.
++ * NULL restores pass-through. Explicit non-sRGB primaries, PQ and linear
++ * content are unaffected. Changes invalidate output caches and fully damage
++ * and schedule the output. Returns false on allocation failure.
++ */
++bool wlr_scene_output_set_sdr_gamut_matrix(struct wlr_scene_output* scene_output, const float matrix[9]);
++
+ /**
+  * Set the HDR display white point from normalized sRGB-encoded RGB values.
+  * The neutral value is {1, 1, 1}. Only PQ outputs are adjusted. The adjustment
+diff --git a/umbrielfx/internal/render/fx_renderer/fx_renderer.h b/umbrielfx/internal/render/fx_renderer/fx_renderer.h
+index e9b553b..1b8f3ac 100644
+--- a/umbrielfx/internal/render/fx_renderer/fx_renderer.h
++++ b/umbrielfx/internal/render/fx_renderer/fx_renderer.h
+@@ -21,6 +21,8 @@ struct wlr_allocator;
+ void fx_renderer_set_allocator(struct wlr_renderer* renderer, struct wlr_allocator* allocator);
+ bool fx_output_set_sdr_transfer_function(struct wlr_output* output, enum wlr_color_transfer_function transfer_function);
+ enum wlr_color_transfer_function fx_output_get_sdr_transfer_function(struct wlr_output* output);
++bool fx_output_set_sdr_gamut_matrix(struct wlr_output* output, const float matrix[9]);
++bool fx_output_get_sdr_gamut_matrix(struct wlr_output* output, float matrix[9]);
+ 
+ // Whether rendering this output buffer directly matches the precision and
+ // clamping of the shared SDR target, which is 8-bit or FP16. Other formats,
+diff --git a/umbrielfx/internal/render/pass.h b/umbrielfx/internal/render/pass.h
+index 2ff61e0..0ebf2d0 100644
+--- a/umbrielfx/internal/render/pass.h
++++ b/umbrielfx/internal/render/pass.h
+@@ -15,7 +15,7 @@ struct fx_gles_render_pass* fx_begin_buffer_pass(
+     struct fx_framebuffer* buffer, struct wlr_egl_context* prev_ctx, struct fx_render_timer* timer,
+     struct wlr_drm_syncobj_timeline* signal_timeline, uint64_t signal_point,
+     struct wlr_color_transform* color_transform, struct fx_offscreen_buffers* output_buffers,
+-    enum wlr_color_transfer_function pq_sdr_transfer, bool offscreen_composition
++    enum wlr_color_transfer_function pq_sdr_transfer, const float pq_sdr_gamut_matrix[9], bool offscreen_composition
+ );
+ 
+ #endif
+diff --git a/umbrielfx/meson.build b/umbrielfx/meson.build
+index 2c1a336..a1914ff 100644
+--- a/umbrielfx/meson.build
++++ b/umbrielfx/meson.build
+@@ -226,6 +226,7 @@ if build_tests
+     'hdr-white-point',
+     'sdr-white-point-alpha',
+     'sdr-curve-consistency',
++    'sdr-gamut-wideness',
+     'sdr-transfer-policy',
+     'optimized-blur-sdr-curve',
+     'optimized-blur-encoded-cache',
+diff --git a/umbrielfx/render/fx_renderer/fx_offscreen_buffers.c b/umbrielfx/render/fx_renderer/fx_offscreen_buffers.c
+index e6f5f59..7240c2d 100644
+--- a/umbrielfx/render/fx_renderer/fx_offscreen_buffers.c
++++ b/umbrielfx/render/fx_renderer/fx_offscreen_buffers.c
+@@ -5,6 +5,7 @@
+ #include "umbrielfx/render/fx_renderer/fx_renderer.h"
+ 
+ #include <stdlib.h>
++#include <string.h>
+ #include <wlr/types/wlr_output.h>
+ #include <wlr/util/addon.h>
+ #include <wlr/util/log.h>
+@@ -12,6 +13,8 @@
+ struct output_sdr_transfer {
+   struct wlr_addon addon;
+   enum wlr_color_transfer_function transfer_function;
++  bool has_sdr_gamut_matrix;
++  float sdr_gamut_matrix[9];
+ };
+ 
+ static void output_sdr_transfer_destroy(struct wlr_addon* addon) {
+@@ -59,6 +62,42 @@ bool fx_output_set_sdr_transfer_function(
+   return true;
+ }
+ 
++bool fx_output_get_sdr_gamut_matrix(struct wlr_output* output, float matrix[9]) {
++  struct wlr_addon* addon = wlr_addon_find(&output->addons, output, &output_sdr_transfer_impl);
++  if (addon == NULL) {
++    return false;
++  }
++  struct output_sdr_transfer* state = wl_container_of(addon, state, addon);
++  if (!state->has_sdr_gamut_matrix) {
++    return false;
++  }
++  memcpy(matrix, state->sdr_gamut_matrix, sizeof(state->sdr_gamut_matrix));
++  return true;
++}
++
++bool fx_output_set_sdr_gamut_matrix(struct wlr_output* output, const float matrix[9]) {
++  struct wlr_addon* addon = wlr_addon_find(&output->addons, output, &output_sdr_transfer_impl);
++  if (addon == NULL && matrix == NULL) {
++    return true;
++  }
++  struct output_sdr_transfer* state;
++  if (addon != NULL) {
++    state = wl_container_of(addon, state, addon);
++  } else {
++    state = calloc(1, sizeof(*state));
++    if (state == NULL) {
++      return false;
++    }
++    state->transfer_function = WLR_COLOR_TRANSFER_FUNCTION_GAMMA22;
++    wlr_addon_init(&state->addon, &output->addons, output, &output_sdr_transfer_impl);
++  }
++  state->has_sdr_gamut_matrix = matrix != NULL;
++  if (matrix != NULL) {
++    memcpy(state->sdr_gamut_matrix, matrix, sizeof(state->sdr_gamut_matrix));
++  }
++  return true;
++}
++
+ static void drop_framebuffer(struct fx_framebuffer** buffer) {
+   if (*buffer == NULL) {
+     return;
+diff --git a/umbrielfx/render/fx_renderer/fx_pass.c b/umbrielfx/render/fx_renderer/fx_pass.c
+index 5fac188..cd9facf 100644
+--- a/umbrielfx/render/fx_renderer/fx_pass.c
++++ b/umbrielfx/render/fx_renderer/fx_pass.c
+@@ -1602,6 +1602,19 @@ static float sdr_to_linear(const struct fx_gles_render_pass* pass, float electri
+   return electrical <= 0.04045F ? electrical / 12.92F : powf((electrical + 0.055F) / 1.055F, 2.4F);
+ }
+ 
++static void pass_sdr_gamut(const struct fx_gles_render_pass* pass, float rgb[3]) {
++  if (!pass->has_sdr_gamut_matrix) {
++    return;
++  }
++  float mapped[3];
++  for (size_t row = 0; row < 3; row++) {
++    mapped[row] = pass->sdr_gamut_matrix[row * 3] * rgb[0]
++        + pass->sdr_gamut_matrix[row * 3 + 1] * rgb[1]
++        + pass->sdr_gamut_matrix[row * 3 + 2] * rgb[2];
++  }
++  memcpy(rgb, mapped, sizeof(mapped));
++}
++
+ bool fx_render_pass_end_animation_shadow(
+     struct fx_gles_render_pass* pass, float softness, float offset_x, float offset_y, const float color[4],
+     const pixman_region32_t* clip
+@@ -1697,6 +1710,7 @@ bool fx_render_pass_end_animation_shadow(
+   for (unsigned i = 0; i < 3; i++) {
+     premult[i] = (pass->has_color_transform ? sdr_to_linear(pass, premult[i]) : premult[i]) * premult[3];
+   }
++  pass_sdr_gamut(pass, premult);
+   glUniform4fv(glGetUniformLocation(vertical->program, "shadow_color"), 1, premult);
+   glActiveTexture(GL_TEXTURE1);
+   glBindTexture(GL_TEXTURE_2D, fx_get_texture(caster)->tex);
+@@ -1735,12 +1749,14 @@ static struct wlr_render_color pass_color(struct fx_gles_render_pass* pass, cons
+   if (!pass->has_color_transform) {
+     return *color;
+   }
+-  return (struct wlr_render_color){
+-      .r = color_to_linear_premult(pass, color->r, color->a),
+-      .g = color_to_linear_premult(pass, color->g, color->a),
+-      .b = color_to_linear_premult(pass, color->b, color->a),
+-      .a = color->a,
++  float converted[4] = {
++      color_to_linear_premult(pass, color->r, color->a),
++      color_to_linear_premult(pass, color->g, color->a),
++      color_to_linear_premult(pass, color->b, color->a),
++      color->a,
+   };
++  pass_sdr_gamut(pass, converted);
++  return (struct wlr_render_color){.r = converted[0], .g = converted[1], .b = converted[2], .a = converted[3]};
+ }
+ 
+ static float* pass_gradient_colors(struct fx_gles_render_pass* pass, const struct fx_gradient* gradient) {
+@@ -1758,6 +1774,7 @@ static float* pass_gradient_colors(struct fx_gles_render_pass* pass, const struc
+     output[1] = color_to_linear_premult(pass, input[1], input[3]);
+     output[2] = color_to_linear_premult(pass, input[2], input[3]);
+     output[3] = input[3];
++    pass_sdr_gamut(pass, output);
+   }
+   return colors;
+ }
+@@ -2146,15 +2163,22 @@ void fx_render_pass_add_texture(struct fx_gles_render_pass* pass, const struct f
+   }
+   const enum wlr_color_transfer_function target_tf =
+       pass->has_color_transform ? WLR_COLOR_TRANSFER_FUNCTION_EXT_LINEAR : pass->sdr_tf;
++  const bool apply_sdr_gamut = pass->has_sdr_gamut_matrix
++      && primaries_passthrough
++      && source_tf != WLR_COLOR_TRANSFER_FUNCTION_ST2084_PQ
++      && source_tf != WLR_COLOR_TRANSFER_FUNCTION_EXT_LINEAR;
+   const bool color_passthrough = source_tf == target_tf
+       && primaries_passthrough
+       && lum_multiplier == 1.0F
+       && !fx_options->map_hdr_to_sdr
+       && !source_power
+-      && source_lut == NULL;
++      && source_lut == NULL
++      && !apply_sdr_gamut;
+ 
+   float primaries_matrix[9];
+-  if (primaries_passthrough) {
++  if (apply_sdr_gamut) {
++    transpose_color_matrix(primaries_matrix, pass->sdr_gamut_matrix);
++  } else if (primaries_passthrough) {
+     wlr_matrix_identity(primaries_matrix);
+   } else {
+     float matrix[9];
+@@ -3360,7 +3384,7 @@ struct fx_gles_render_pass* fx_begin_buffer_pass(
+     struct fx_framebuffer* buffer, struct wlr_egl_context* prev_ctx, struct fx_render_timer* timer,
+     struct wlr_drm_syncobj_timeline* signal_timeline, uint64_t signal_point,
+     struct wlr_color_transform* color_transform, struct fx_offscreen_buffers* output_buffers,
+-    enum wlr_color_transfer_function pq_sdr_transfer, bool offscreen_composition
++    enum wlr_color_transfer_function pq_sdr_transfer, const float pq_sdr_gamut_matrix[9], bool offscreen_composition
+ ) {
+   struct fx_renderer* renderer = buffer->renderer;
+   struct wlr_buffer* wlr_buffer = buffer->buffer;
+@@ -3404,6 +3428,10 @@ struct fx_gles_render_pass* fx_begin_buffer_pass(
+     // destination reselects the SDR decode curve (the sdr_transfer setting).
+     if (state.tf == WLR_COLOR_TRANSFER_FUNCTION_ST2084_PQ) {
+       sdr_tf = pq_sdr_transfer;
++      if (pq_sdr_gamut_matrix != NULL) {
++        memcpy(pass->sdr_gamut_matrix, pq_sdr_gamut_matrix, sizeof(pass->sdr_gamut_matrix));
++        pass->has_sdr_gamut_matrix = true;
++      }
+     }
+     struct wlr_allocator* allocator = output_buffers != NULL ? output_buffers->allocator : renderer->allocator;
+     if (allocator == NULL) {
+diff --git a/umbrielfx/render/fx_renderer/fx_renderer.c b/umbrielfx/render/fx_renderer/fx_renderer.c
+index 3607df3..6e503db 100644
+--- a/umbrielfx/render/fx_renderer/fx_renderer.c
++++ b/umbrielfx/render/fx_renderer/fx_renderer.c
+@@ -164,7 +164,7 @@ static void fx_renderer_destroy(struct wlr_renderer* wlr_renderer) {
+ static struct wlr_render_pass* begin_buffer_pass_with_output(
+     struct wlr_renderer* wlr_renderer, struct wlr_buffer* wlr_buffer, const struct wlr_buffer_pass_options* options,
+     struct fx_offscreen_buffers* output_buffers, enum wlr_color_transfer_function pq_sdr_transfer,
+-    bool offscreen_composition
++    const float pq_sdr_gamut_matrix[9], bool offscreen_composition
+ ) {
+   struct fx_renderer* renderer = fx_get_renderer(wlr_renderer);
+ 
+@@ -190,7 +190,7 @@ static struct wlr_render_pass* begin_buffer_pass_with_output(
+ 
+   struct fx_gles_render_pass* pass = fx_begin_buffer_pass(
+       buffer, &prev_ctx, timer, options->signal_timeline, options->signal_point, options->color_transform,
+-      output_buffers, pq_sdr_transfer, offscreen_composition
++      output_buffers, pq_sdr_transfer, pq_sdr_gamut_matrix, offscreen_composition
+   );
+   if (!pass) {
+     wlr_egl_restore_context(&prev_ctx);
+@@ -212,7 +212,7 @@ static struct wlr_render_pass* begin_buffer_pass(
+     struct wlr_renderer* wlr_renderer, struct wlr_buffer* wlr_buffer, const struct wlr_buffer_pass_options* options
+ ) {
+   struct wlr_render_pass* pass = begin_buffer_pass_with_output(
+-      wlr_renderer, wlr_buffer, options, NULL, WLR_COLOR_TRANSFER_FUNCTION_GAMMA22, false
++      wlr_renderer, wlr_buffer, options, NULL, WLR_COLOR_TRANSFER_FUNCTION_GAMMA22, NULL, false
+   );
+   // Outputs use fx_renderer_begin_output_buffer_pass. Other callers here render into buffers a client reads
+   // (capture destinations); fx_framebuffer_copy clears the flag for its internal targets.
+@@ -257,9 +257,11 @@ static struct wlr_render_pass* begin_output_buffer_pass(
+     fx_offscreen_buffers_invalidate_blend(output);
+   }
+ 
++  float gamut_matrix[9];
++  const bool has_gamut_matrix = fx_output_get_sdr_gamut_matrix(output, gamut_matrix);
+   struct wlr_render_pass* pass = begin_buffer_pass_with_output(
+       output->renderer, buffer, options, output_buffers, fx_output_get_sdr_transfer_function(output),
+-      offscreen_composition
++      has_gamut_matrix ? gamut_matrix : NULL, offscreen_composition
+   );
+   if (pass != NULL) {
+     fx_get_render_pass(pass)->output_target = true;
+diff --git a/umbrielfx/tests/color.c b/umbrielfx/tests/color.c
+index b2d605e..aefabbf 100644
+--- a/umbrielfx/tests/color.c
++++ b/umbrielfx/tests/color.c
+@@ -1008,6 +1008,120 @@ static bool render_sdr_on(
+   return wlr_render_pass_submit(pass) && saved;
+ }
+ 
++static bool render_gamut_sample(
++    struct fixture* fixture, struct wlr_buffer* target, struct wlr_texture* fill, const struct wlr_render_color* color,
++    enum wlr_color_transfer_function texture_tf, uint8_t shown[2][4]
++) {
++  if (!render_sdr_on(fixture, target, fill, color, texture_tf, WLR_COLOR_TRANSFER_FUNCTION_ST2084_PQ, false)) {
++    return false;
++  }
++  for (size_t side = 0; side < 2; side++) {
++    const int x = side == 0 ? TEST_WIDTH / 4 : TEST_WIDTH * 3 / 4;
++    if (!fixture_read_display_pixel(fixture, target, x, TEST_HEIGHT / 2, shown[side])) {
++      return false;
++    }
++  }
++  return true;
++}
++
++static bool test_sdr_gamut_wideness(struct fixture* fixture) {
++  bool ok = true;
++  const uint8_t red[4] = {204, 51, 25, 255};
++  const uint8_t white[4] = {255, 255, 255, 255};
++  const struct wlr_render_color red_color = {.r = 0.8f, .g = 0.2f, .b = 0.1f, .a = 1.0f};
++  const struct wlr_render_color white_color = {.r = 1.0f, .g = 1.0f, .b = 1.0f, .a = 1.0f};
++  const enum wlr_color_transfer_function hdr_sources[] = {
++      WLR_COLOR_TRANSFER_FUNCTION_ST2084_PQ,
++      WLR_COLOR_TRANSFER_FUNCTION_EXT_LINEAR,
++  };
++  struct wlr_texture* red_texture = wlr_texture_from_pixels(fixture->renderer, DRM_FORMAT_ABGR8888, 4, 1, 1, red);
++  struct wlr_texture* white_texture = wlr_texture_from_pixels(fixture->renderer, DRM_FORMAT_ABGR8888, 4, 1, 1, white);
++  struct wlr_buffer* target = create_output_buffer(fixture, DRM_FORMAT_ABGR8888, TEST_WIDTH, TEST_HEIGHT);
++  struct wlr_scene* scene = wlr_scene_create();
++  struct wlr_scene_output* scene_output = scene != NULL ? wlr_scene_output_create(scene, fixture->output) : NULL;
++  if (!check(
++          red_texture != NULL && white_texture != NULL && target != NULL && scene_output != NULL,
++          "create SDR gamut wideness fixtures"
++      )) {
++    ok = false;
++    goto out;
++  }
++
++  uint8_t plain[2][4] = {0};
++  uint8_t white_plain[2][4] = {0};
++  uint8_t native_hdr[2][4] = {0};
++  if (!check(render_gamut_sample(fixture, target, red_texture, &red_color, 0, plain), "render default SDR gamut")
++      || !check(
++          render_gamut_sample(fixture, target, white_texture, &white_color, 0, white_plain), "render default white"
++      )) {
++    ok = false;
++    goto out;
++  }
++  for (size_t source = 0; source < 2; source++) {
++    uint8_t shown[2][4] = {0};
++    if (!check(
++            render_gamut_sample(fixture, target, red_texture, &red_color, hdr_sources[source], shown),
++            "render native HDR baseline"
++        )) {
++      ok = false;
++      goto out;
++    }
++    memcpy(native_hdr[source], shown[0], sizeof(native_hdr[source]));
++  }
++
++  const float matrix[9] = {0.5f, 0.25f, 0.25f, 0.0f, 1.0f, 0.0f, 0.0f, 0.0f, 1.0f};
++  ok = check(wlr_scene_output_set_sdr_gamut_matrix(scene_output, matrix), "enable SDR gamut matrix") && ok;
++  uint8_t widened[2][4] = {0};
++  ok = check(render_gamut_sample(fixture, target, red_texture, &red_color, 0, widened), "render widened SDR") && ok;
++  for (size_t side = 0; side < 2; side++) {
++    ok = check(memcmp(plain[side], widened[side], sizeof(plain[side])) != 0, "untagged SDR texture and rect change")
++        && ok;
++  }
++
++  uint8_t white_widened[2][4] = {0};
++  ok =
++      check(render_gamut_sample(fixture, target, white_texture, &white_color, 0, white_widened), "render widened white")
++      && ok;
++  for (size_t side = 0; side < 2; side++) {
++    ok = check(memcmp(white_plain[side], white_widened[side], sizeof(white_plain[side])) == 0, "white is bit-identical")
++        && ok;
++  }
++  for (size_t source = 0; source < 2; source++) {
++    uint8_t shown[2][4] = {0};
++    ok = check(
++             render_gamut_sample(fixture, target, red_texture, &red_color, hdr_sources[source], shown),
++             "render native HDR with SDR matrix"
++         )
++        && ok;
++    ok = check(memcmp(native_hdr[source], shown[0], sizeof(native_hdr[source])) == 0, "PQ and linear are bit-identical")
++        && ok;
++  }
++
++  ok = check(wlr_scene_output_set_sdr_gamut_matrix(scene_output, NULL), "clear SDR gamut matrix") && ok;
++  uint8_t restored[2][4] = {0};
++  ok = check(render_gamut_sample(fixture, target, red_texture, &red_color, 0, restored), "render restored default SDR")
++      && ok;
++  for (size_t side = 0; side < 2; side++) {
++    ok = check(memcmp(plain[side], restored[side], sizeof(plain[side])) == 0, "default is bit-identical after reset")
++        && ok;
++  }
++
++out:
++  if (scene != NULL) {
++    wlr_scene_node_destroy(&scene->tree.node);
++  }
++  if (target != NULL) {
++    wlr_buffer_drop(target);
++  }
++  if (red_texture != NULL) {
++    wlr_texture_destroy(red_texture);
++  }
++  if (white_texture != NULL) {
++    wlr_texture_destroy(white_texture);
++  }
++  return ok;
++}
++
+ // Untagged SDR and compositor colors decode as sRGB on an SDR output; on a PQ
+ // output the sdr_transfer policy selects their decode curve. Explicit SDR
+ // metadata keeps its own decoding curve. Both SDR capture paths encode the
+@@ -3784,6 +3898,8 @@ int main(int argc, char* argv[]) {
+     ok = test_sdr_white_point_alpha(&fixture);
+   } else if (strcmp(argv[1], "sdr-curve-consistency") == 0) {
+     ok = test_sdr_curve_consistency(&fixture);
++  } else if (strcmp(argv[1], "sdr-gamut-wideness") == 0) {
++    ok = test_sdr_gamut_wideness(&fixture);
+   } else if (strcmp(argv[1], "sdr-transfer-policy") == 0) {
+     ok = test_sdr_transfer_policy(&fixture);
+   } else if (strcmp(argv[1], "optimized-blur-sdr-curve") == 0) {
+diff --git a/umbrielfx/types/scene/wlr_scene.c b/umbrielfx/types/scene/wlr_scene.c
+index 9c14534..cdc1d97 100644
+--- a/umbrielfx/types/scene/wlr_scene.c
++++ b/umbrielfx/types/scene/wlr_scene.c
+@@ -5141,6 +5141,25 @@ static void scene_output_update_hdr_white_point_cursor(
+   scene_output->hdr_white_point_cursor_locked = lock;
+ }
+ 
++static bool scene_output_sdr_gamut_matrix_active(
++    const struct wlr_scene_output* scene_output, const struct wlr_output_image_description* description
++) {
++  return scene_output->sdr_gamut_matrix_active
++      && description != NULL
++      && description->transfer_function == WLR_COLOR_TRANSFER_FUNCTION_ST2084_PQ;
++}
++
++static void scene_output_update_sdr_gamut_matrix_cursor(
++    struct wlr_scene_output* scene_output, const struct wlr_output_image_description* description, bool enabled
++) {
++  const bool lock = enabled && scene_output_sdr_gamut_matrix_active(scene_output, description);
++  if (lock == scene_output->sdr_gamut_matrix_cursor_locked) {
++    return;
++  }
++  wlr_output_lock_software_cursors(scene_output->output, lock);
++  scene_output->sdr_gamut_matrix_cursor_locked = lock;
++}
++
+ static void scene_output_handle_commit(struct wl_listener* listener, void* data) {
+   struct wlr_scene_output* scene_output = wl_container_of(listener, scene_output, output_commit);
+   struct wlr_output_event_commit* event = data;
+@@ -5149,6 +5168,9 @@ static void scene_output_handle_commit(struct wl_listener* listener, void* data)
+   scene_output_update_hdr_white_point_cursor(
+       scene_output, scene_output->output->image_description, scene_output->output->enabled
+   );
++  scene_output_update_sdr_gamut_matrix_cursor(
++      scene_output, scene_output->output->image_description, scene_output->output->enabled
++  );
+ 
+   // if the output has been committed with a certain damage, we know that region
+   // will be acknowledged by the backend so we don't need to keep track of it
+@@ -5309,6 +5331,10 @@ void wlr_scene_output_destroy(struct wlr_scene_output* scene_output) {
+     wlr_output_lock_software_cursors(scene_output->output, false);
+     scene_output->hdr_white_point_cursor_locked = false;
+   }
++  if (scene_output->sdr_gamut_matrix_cursor_locked) {
++    wlr_output_lock_software_cursors(scene_output->output, false);
++    scene_output->sdr_gamut_matrix_cursor_locked = false;
++  }
+ 
+   wl_signal_emit_mutable(&scene_output->events.destroy, NULL);
+ 
+@@ -5437,6 +5463,26 @@ bool wlr_scene_output_set_sdr_transfer_function(
+   return true;
+ }
+ 
++bool wlr_scene_output_set_sdr_gamut_matrix(struct wlr_scene_output* scene_output, const float matrix[9]) {
++  float previous[9];
++  const bool previous_active = fx_output_get_sdr_gamut_matrix(scene_output->output, previous);
++  if (previous_active == (matrix != NULL) && (!previous_active || memcmp(previous, matrix, sizeof(previous)) == 0)) {
++    return true;
++  }
++  if (!fx_output_set_sdr_gamut_matrix(scene_output->output, matrix)) {
++    return false;
++  }
++  scene_output->sdr_gamut_matrix_active = matrix != NULL;
++  fx_offscreen_buffers_invalidate_blend(scene_output->output);
++  fx_renderer_clear_output_effect_buffers(scene_output->output);
++  scene_output_dirty_optimized_blur(scene_output, &scene_output->scene->tree.node);
++  scene_output_update_sdr_gamut_matrix_cursor(
++      scene_output, scene_output->output->image_description, scene_output->output->enabled
++  );
++  scene_output_damage_whole(scene_output);
++  return true;
++}
++
+ void wlr_scene_output_set_hdr_white_point(struct wlr_scene_output* scene_output, const float srgb_white[static 3]) {
+   bool active = false;
+   bool changed = false;
+@@ -6777,6 +6823,7 @@ static bool scene_output_build_state(
+       options->color_transform != NULL
+       || render_gamma_lut
+       || scene_output_hdr_white_point_active(scene_output, output_pending_image_description(output, state))
++      || scene_output_sdr_gamut_matrix_active(scene_output, output_pending_image_description(output, state))
+   ) {
+     scanout_status = WLR_SCENE_DIRECT_SCANOUT_COLOR;
+   } else if (list_len == 0) {
+@@ -7194,6 +7241,8 @@ bool wlr_scene_output_build_state(
+   // a hardware plane, so the pending frame keeps its composited cursor.
+   scene_output_update_hdr_white_point_cursor(scene_output, output_pending_image_description(output, state), enabled);
++  scene_output_update_sdr_gamut_matrix_cursor(scene_output, output_pending_image_description(output, state), enabled);
+   const bool success = scene_output_build_state(scene_output, state, options);
+   scene_output_update_hdr_white_point_cursor(scene_output, output->image_description, output->enabled);
++  scene_output_update_sdr_gamut_matrix_cursor(scene_output, output->image_description, output->enabled);
+   return success;
+ }
+
