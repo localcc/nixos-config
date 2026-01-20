@@ -16,28 +16,28 @@ let
   );
 
   # vkd3d-proton with Saancreed's nvapi-extras (D3D12 NV shader extensions, RTXMG)
-  # and dxvk-nvapi d3d12-extras, injected into GE-Proton11-7.
+  # and dxvk-nvapi d3d12-extras, injected into GE-Proton11-17.
   vkd3d-proton-src = pkgs.fetchFromGitHub {
     owner = "Saancreed";
     repo = "vkd3d-proton";
-    rev = "d9df3232e62f7952ffb2bc95ea82e84cd2e2fbad";
+    rev = "5ab389f21cf488d7e26a248c569481b655c6fad3";
     fetchSubmodules = true;
-    hash = "sha256-rUsp/MS/pZETDB/4MYKRDYSgpi6zTMck8F2Ulo+D2QA=";
+    hash = "sha256-2TIuA2JPnMaUZIpNdFSvMh+VdagbNMI9ml6l6aZPV64=";
   };
 
   dxvk-nvapi-src = pkgs.fetchFromGitHub {
     owner = "jp7677";
     repo = "dxvk-nvapi";
-    rev = "99f629d4e28cf5f6ef6d80716172b5f093ccc9e5";
+    rev = "6071ab8f396fee440774411c9f079ca15cb6ddcf";
     fetchSubmodules = true;
-    hash = "sha256-Nq2Wip6982q16ZDdoVsGfM9fANT9GuaPn+diN34FCTc=";
+    hash = "sha256-OCKhJiu1MldmaCQyN9KsDcEZiqUvQisMUL2d+4AnqTo=";
   };
 
   mkVkd3dProton =
     cross:
     cross.stdenv.mkDerivation {
       pname = "vkd3d-proton-nvapi-extras";
-      version = "3.1.0";
+      version = "3.2.0";
       src = vkd3d-proton-src;
       nativeBuildInputs = with pkgs; [
         meson
@@ -53,7 +53,7 @@ let
     cross:
     cross.stdenv.mkDerivation {
       pname = "dxvk-nvapi-d3d12-extras";
-      version = "0.9.2";
+      version = "0.9.3";
       src = dxvk-nvapi-src;
       nativeBuildInputs = with pkgs; [
         meson
@@ -66,11 +66,11 @@ let
 
   proton-ge-nvapi = pkgs.stdenvNoCC.mkDerivation (finalAttrs: {
     pname = "proton-ge-nvapi";
-    version = "GE-Proton11-7";
+    version = "GE-Proton11-17";
 
     src = pkgs.fetchzip {
-      url = "https://github.com/GloriousEggroll/proton-ge-custom/releases/download/GE-Proton11-7/GE-Proton11-7-x86_64.tar.gz";
-      hash = "sha256-ftW0vE45v2JsbaYqo/So0ZFfvdtakHX0XEXEE4TdxLk=";
+      url = "https://github.com/GloriousEggroll/proton-ge-custom/releases/download/GE-Proton11-17/GE-Proton11-17-x86_64.tar.gz";
+      hash = "sha256-dZQ1aV2tC5OD0Z/6HrctckTeWTXYP1h3fPy2Hhj1IzE=";
     };
 
     dontUnpack = true;
@@ -100,13 +100,13 @@ let
         $steamcompattool/files/lib/wine/nvapi/i386-windows/
 
       substituteInPlace $steamcompattool/compatibilitytool.vdf \
-        --replace-fail "GE-Proton11-7-x86_64" "GE-Proton11-7-nvapi"
+        --replace-fail "GE-Proton11-17-x86_64" "GE-Proton11-17-nvapi"
 
       runHook postInstall
     '';
 
     meta = {
-      description = "GE-Proton11-7 with vkd3d-proton nvapi-extras and dxvk-nvapi d3d12-extras";
+      description = "GE-Proton11-17 with vkd3d-proton nvapi-extras and dxvk-nvapi d3d12-extras";
       homepage = "https://github.com/GloriousEggroll/proton-ge-custom";
       license = lib.licenses.bsd3;
       platforms = [ "x86_64-linux" ];
