@@ -69,7 +69,6 @@ in
 
   security.sudo.wheelNeedsPassword = false;
 
-  kde.enable = true;
   desktop.enable = true;
   desktop.multi-de = false;
   wifi.enable = true;
@@ -173,6 +172,11 @@ in
     mode = "600";
   };
 
+  umbriel = {
+    enable = true;
+    sessionPackage = config.home-manager.users.kate.programs.umbriel.package;
+  };
+
   home-manager.users.kate =
     { lib, ... }:
     {
@@ -187,8 +191,49 @@ in
         ../../../common/home/zellij.nix
         ../../../common/home/alacritty.nix
         ../../../common/home/syncthing.nix
+        ../../../common/home/luciole.nix
+        ../../../common/home/umbriel.nix
         ./audio.nix
       ];
+
+      umbriel = {
+        enable = true;
+        wallpaper = ../../../assets/train_floats_guy_and_dogs_watch.png;
+        outputs = {
+          "eDP-2" = {
+            mode = "2880x1800@120";
+            hdr = "on";
+            scale = 1.75;
+            position = [
+              (-320)
+              0
+            ];
+          };
+          "eDP-1" = {
+            mode = "2880x1800@120";
+            hdr = "on";
+            scale = 1.75;
+            position = [
+              (-320)
+              0
+            ];
+          };
+          "HDMI-A-1" = {
+            mode = "2560x1440@144";
+            hdr = "on";
+            position = [
+              (-2880)
+              (-451)
+            ];
+            color_profile = ../../../assets/Xiaomi-G-Pro-27i-EDID-r97.icm;
+            bit_depth = 10;
+            sdr_white = 500;
+            sdr_gamut_wideness = 0.3;
+
+            focus_at_startup = true;
+          };
+        };
+      };
 
       home.activation.vmdir = lib.hm.dag.entryAfter [ "writeBoundary" ] (
         builtins.concatStringsSep "\n" (builtins.map (dir: "mkdir -p ${dir}") vmdirs)
@@ -231,25 +276,6 @@ in
           path = "/home/kate/.local/share/opencode";
           devices = [ "kate_madoka" ];
         };
-      };
-
-      xdg.portal = {
-        enable = true;
-        config.common.default = "kde";
-        extraPortals = with pkgs; [
-          kdePackages.xdg-desktop-portal-kde
-        ];
-      };
-
-      xdg.configFile."autostart/wave-3-fix.desktop" = {
-        text = ''
-          [Desktop Entry]
-          Type=Application
-          Name=Elgato Wave: 3 input "stuck" fix
-          Exec=${wave3FixScript}
-          X-KDE-autostart-phase=2
-          NoDisplay=true
-        '';
       };
 
       # do not remove
@@ -477,9 +503,12 @@ in
     '';
 
   environment.systemPackages = with pkgs; [
+    ddcutil
     efibootmgr
     gsettings-desktop-schemas
     inputs.nsight-graphics.packages.${system}.default
+    kdePackages.kwallet
+    kdePackages.kwalletmanager
     nodejs_24
     lsof
     kdiskmark
