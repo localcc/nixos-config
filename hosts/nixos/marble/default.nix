@@ -17,19 +17,6 @@ let
     win11-vmdir
   ];
 
-  wave3FixScript = pkgs.writeShellScript "wave-3-fix" ''
-    #!/bin/sh
-    DEV_ID=$(${lib.getExe' pkgs.pipewire "pw-dump"} | ${lib.getExe' pkgs.jq "jq"} -r '
-      .[]
-      | select(.type=="PipeWire:Interface:Device")
-      | select(.info.props["device.name"]=="alsa_card.usb-Elgato_Systems_Elgato_Wave_3_BS04K1A03612-00")
-      | .id')
-
-    ${lib.getExe' pkgs.wireplumber "wpctl"} set-profile "$DEV_ID" 2
-    sleep 5
-    ${lib.getExe' pkgs.wireplumber "wpctl"} set-profile "$DEV_ID" 5
-  '';
-
   # jackWrap =
   #   drv:
   #   pkgs.symlinkJoin {

@@ -40,6 +40,30 @@ in
     '';
   };
 
+  home.file.".config/pipewire/pipewire.conf.d/51-wave3-quantum.conf".text = ''
+    context.properties = {
+      default.clock.quantum = 256
+      default.clock.min-quantum = 256
+    }
+  '';
+
+  home.file.".config/wireplumber/wireplumber.conf.d/51-wave3.conf".text = ''
+    monitor.alsa.rules = [
+      {
+        matches = [
+          { node.name = "~alsa_input.usb-Elgato_Systems_Elgato_Wave_3.*" }
+        ]
+        actions = {
+          update-props = {
+            session.suspend-timeout-seconds = 0
+            node.pause-on-idle = false
+            node.always-process = true
+          }
+        }
+      }
+    ]
+  '';
+
   home.file.".config/pipewire/pipewire.conf.d/replay-setup.conf" = {
     text = ''
       context.modules = [
