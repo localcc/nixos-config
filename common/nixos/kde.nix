@@ -78,7 +78,6 @@ in
         kdePackages.oxygen
         kdePackages.oxygen-icons
         kdePackages.kclock
-        nautilus
         polkit_gnome
       ];
       services.gvfs.enable = true;
