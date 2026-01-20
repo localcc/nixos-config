@@ -19,7 +19,8 @@
     ./desktop.nix
     ./games.nix
     ./embedded.nix
-    ./kde.nix # fuckass hdr
+    ./kde.nix
+    ./umbriel.nix
     ./flatpak
     inputs.blackwall.nixosModules.default
     inputs.sing.nixosModules.default
@@ -56,6 +57,8 @@
 
   # unpackaged executables
   programs.nix-ld.enable = true;
+
+  environment.shells = [ pkgs.nushell ];
 
   environment.systemPackages =
     with pkgs;
