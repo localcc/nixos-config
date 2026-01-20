@@ -61,7 +61,7 @@ in
       [
         discord
         trayscale
-        unstable.telegram-desktop
+        telegram-desktop
         # gnu (ew)
         gnumake
         gcc15
